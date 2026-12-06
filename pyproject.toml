@@ -1,19 +1,56 @@
 [build-system]
-requires = ["setuptools>=75", "wheel"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hoi4-copilot"
-version = "1.0.0"
-description = "Read-only Hearts of Iron IV campaign intelligence MCP server"
-license = "AGPL-3.0-or-later"
+# The one place the version is written: src/hoi4_copilot/__init__.py.
+dynamic = ["version"]
+description = "Read-only Hearts of Iron IV campaign intelligence for AI assistants (an MCP server)"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "NOTICE.md"]
 authors = [{ name = "ghosttown256" }]
 requires-python = ">=3.11"
-dependencies = ["mcp>=1.10,<2"]
+# The only direct dependency. requirements.lock holds the tested, hash-checked set for players;
+# refresh it with the command in CONTRIBUTING.md whenever this line changes.
+dependencies = ["mcp>=1.30,<3"]
+keywords = ["hearts-of-iron-iv", "hoi4", "mcp", "model-context-protocol", "paradox"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Games/Entertainment :: Real Time Strategy",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/ghosttown256/hoi4-copilot"
+Documentation = "https://github.com/ghosttown256/hoi4-copilot#readme"
+Changelog = "https://github.com/ghosttown256/hoi4-copilot/blob/main/CHANGELOG.md"
+Issues = "https://github.com/ghosttown256/hoi4-copilot/issues"
 
 [project.scripts]
 hoi4-copilot = "hoi4_copilot.cli:main"
 
+[tool.setuptools.dynamic]
+version = { attr = "hoi4_copilot.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The tests always exercise this checkout (src/), also when an older copy is installed.
+pythonpath = ["src", "scripts"]
+addopts = "-q -p no:cacheprovider"

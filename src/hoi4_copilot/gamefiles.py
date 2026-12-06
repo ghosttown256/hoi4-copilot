@@ -1,3 +1,5 @@
+# HOI4 Co-Pilot — Copyright (c) 2026 ghosttown256
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE.
 """Read-only lookups in the installed game (never the save).
 
 The game's own script files are the authoritative rules for the installed version
@@ -18,8 +20,9 @@ from .errors import CopilotError
 STATE_KEY = re.compile(r'STATE_(\d+)\Z')
 # A localisation value ends at its closing quote (escapes respected); a trailing comment may
 # hold quotes of its own. Lines with unescaped inner quotes fall back to the greedy form.
-LOC_STRICT = re.compile(r'^\s*([A-Za-z0-9_.\-]+):\d*\s+"([^"\\]*(?:\\.[^"\\]*)*)"\s*(?:#.*)?$')
-LOC_LINE = re.compile(r'^\s*([A-Za-z0-9_.\-]+):\d*\s+"(.*)"\s*(?:#.*)?$')
+# The version number and the blank before the quote are both optional (`KEY:0"text"`, `KEY:"text"`).
+LOC_STRICT = re.compile(r'^\s*([A-Za-z0-9_.\-]+):\d*\s*"([^"\\]*(?:\\.[^"\\]*)*)"\s*(?:#.*)?$')
+LOC_LINE = re.compile(r'^\s*([A-Za-z0-9_.\-]+):\d*\s*"(.*)"\s*(?:#.*)?$')
 MAX_FILE_BYTES = 8 * 1024 * 1024
 KINDS = ('decision', 'decision_category', 'focus', 'idea', 'technology', 'event', 'character', 'grand_doctrine', 'subdoctrine', 'doctrine_track', 'adjacency_rule', 'occupation_law', 'compliance_modifier', 'building', 'state_category', 'special_project', 'scripted_trigger', 'scripted_effect', 'game_definition', 'documentation', 'define', 'wiki')
 # Helpers other definitions call by name, every other definition in common/ and the game's own
@@ -47,11 +50,21 @@ CONTAINERS = {'equipments', 'duplicate_archetypes', 'sub_units', 'equipment_modu
               'opinion_modifiers', 'leader_traits', 'unit_medals', 'medals', 'resources', 'equipment_group',
               'continuous_focus_palette', 'categories', 'branch_intelligence', 'branch_defense',
               'branch_operation', 'branch_operative', 'branch_crypto', 'idea_categories'}
+# Blocks that all share one key and carry their name in `id` (autonomy_state = { id = autonomy_puppet … }).
+ID_NAMED = {'technology_sharing_group', 'autonomy_state'}
+# Rule blocks that sit inside a definition and never name one: a block that holds any of them is a
+# definition itself, not a wrapper around definitions.
+RULE_BLOCKS = {'allowed', 'available', 'visible', 'enable', 'trigger', 'remove_trigger', 'cancel_trigger', 'effect', 'modifier',
+               'ai_will_do', 'on_add', 'on_remove', 'complete_effect', 'remove_effect', 'initial_trait', 'trait', 'equipment_bonus'}
 DOCTRINE_KINDS = ('grand_doctrine', 'subdoctrine', 'doctrine_track')
 # Keys of doctrine definitions that are structure/presentation, not effects.
 DOCTRINE_META = {'visible', 'track', 'tracks', 'folder', 'name', 'description', 'icon', 'xp_cost', 'xp_type', 'available', 'ai_will_do', 'rewards', 'milestones', 'background', 'icon_frame', 'mastery'}
-DEFINE_TABLE = re.compile(r'^(N[A-Za-z_]+)\s*=\s*\{')
-DEFINE_LINE = re.compile(r'^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$')
+# A table of constants (NCountry = {), at any indentation. A constant is written in capitals
+# (NAVAL_MISSION_COEFS = {), a table name has small letters; NAI is the one exception.
+DEFINE_TABLE = re.compile(r'^\s*(N[A-Za-z_]*[a-z][A-Za-z_]*|NAI)\s*=\s*\{')
+# The value runs to the end of the line and is trimmed afterwards: a lazy group in front of
+# `\s*$` re-scans every run of blanks and takes quadratic time on one long line.
+DEFINE_LINE = re.compile(r'^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.*)')
 DEFINE_CHARS = 1000
 # Presentation/AI keys of a definition itself (its top level only): they cost tokens without
 # changing the rules a player sees. Prices and rules (custom_cost_trigger, allowed_civil_war,
@@ -73,6 +86,10 @@ _WS = r'(?:\s++|#[^\r\n]*+)*+'
 SUSPECT = re.compile(r'[!=<>{}](?:(?<=!)(?!=)|(?<=[{}])' + _WS + r'(?:[=<>]|!=)|(?<=[=<>!])=?+' + _WS + r'[=<>!}]'
                      r'|(?<=[=<>])' + _WS + r'(?:"[^"\\]*+(?:\\.[^"\\]*+)*+"|[^\s{}=<>!#"]++)' + _WS + r'(?:[=<>]|!=))')
 SUSPECT_NUMBER = re.compile(r'[eE](?<=[\d.][eE])[+-]?\d{3}|\d{300}')
+# A file can name a value once (`@pp = 75`) and use the name (`cost = @pp`). One pass over
+# quoted strings, comments and @names; a name counts only at the start of a token.
+CONSTANT = re.compile(r'"(?:[^"\\]++|\\.)*+"|#[^\r\n]*+|(?<![^\s=<>{}])(@\w++)([ \t]*+=(?!=)[ \t]*+("[^"\r\n]*+"|[^\s#{}=<>"]++))?')
+REPAIRED = 'damaged and repaired while reading'
 
 
 def find_game_dir(candidates):
@@ -175,14 +192,42 @@ def state_names(game_dir: Path | None) -> dict[int, str]:
     return names
 
 
-def lenient_parse(text: str) -> Block:
+def resolve_constants(text: str) -> str:
+    """Game script with every use of a file constant replaced by its value (`@pp = 75` …
+    `cost = @pp` reads `cost = 75`), so a price or a research cost written through a name is a
+    number like any other. A name the file has not defined by then stays as written."""
+    if '@' not in text:
+        return text
+    values, out, last = {}, [], 0
+    for m in CONSTANT.finditer(text):
+        name = m.group(1)
+        if name is None:
+            continue  # a quoted string or a comment
+        if m.group(2):
+            value = m.group(3)
+            values[name] = values.get(value, value)
+        elif name in values:
+            out.append(text[last:m.start()])
+            out.append(values[name])
+            last = m.end()
+    if not out:
+        return text
+    out.append(text[last:])
+    return ''.join(out)
+
+
+def lenient_parse(text: str, repairs: list | None = None) -> Block:
     """Parse game script the way the engine tolerates it: stray closing braces are
-    dropped and unclosed blocks are closed at end of file."""
+    dropped and unclosed blocks are closed at end of file. What had to be repaired is
+    appended to `repairs`: a repair can move or lose the definitions after the damage,
+    so the caller has to be able to say that the file was not read as written."""
+    text = resolve_constants(text)
     try:
         return parse(text)
     except CopilotError:
         pass
     out = []; depth = 0; last = 0
+    stray = quotes = 0
     for m in STRUCTURE.finditer(text):
         if m.start() < last:
             continue  # inside the removed remainder of an unterminated-quote line
@@ -191,17 +236,33 @@ def lenient_parse(text: str) -> Block:
             depth += 1
         elif tok == '}':
             if depth == 0:
-                out.append(text[last:m.start()]); last = m.end(); continue
+                out.append(text[last:m.start()]); last = m.end(); stray += 1; continue
             depth -= 1
         elif tok == '"':
             # Unterminated quote: cut the line's remainder.
             end = text.find('\n', m.start())
-            out.append(text[last:m.start()]); last = end if end >= 0 else len(text)
+            out.append(text[last:m.start()]); last = end if end >= 0 else len(text); quotes += 1
     out.append(text[last:])
-    return parse(''.join(out) + '\n' + '}' * depth)
+    root = parse(''.join(out) + '\n' + '}' * depth)
+    if repairs is not None:
+        for n, one, many in ((stray, 'stray closing brace dropped', 'stray closing braces dropped'),
+                             (quotes, 'line cut after an unpaired quote', 'lines cut after an unpaired quote'),
+                             (depth, 'block closed at the end of the file', 'blocks closed at the end of the file')):
+            if n:
+                repairs.append(f'{n} {one if n == 1 else many}')
+    return root
 
 
-CLEAN_LOC = re.compile(r'§[A-Za-z!]|£[A-Za-z0-9_|]+')
+def parse_problem(ex) -> str:
+    """What is wrong with a game file, from a parser error. The parser is the save parser and
+    words its errors for a save ("Save contains …", "wait for the game to finish saving");
+    a game file is not a save and saving again never repairs it."""
+    text = re.sub(r'^Save contains\s+', '', str(getattr(ex, 'message', '') or ex)).rstrip('.')
+    return text if text and 'sav' not in text.lower() else 'a syntax error'
+
+
+# A colour code is § and one character of any kind (§Y, §0, the closing §!).
+CLEAN_LOC = re.compile(r'§.|£[A-Za-z0-9_|]+')
 
 
 def clean(text):
@@ -249,6 +310,35 @@ def _lua_comment(line):
             return line[:i], line[i + 2:].strip()
         i += 1
     return line, ''
+
+
+def lua_arithmetic(code):
+    """The result of a Lua expression made of plain numbers and + - * / ("0.5 * 2"), written the
+    way Lua prints a number; None for a single number and for everything else. A reader that
+    takes the first number of such a line would answer 0.5 where the game uses 1."""
+    if not re.fullmatch(r'[-+*/()\s.0-9eE]+', code) or not re.search(r'[0-9.)]\s*[-+*/]', code):
+        return None
+    import ast
+
+    def result(node):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return float(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            x = result(node.operand)
+            return None if x is None else (-x if isinstance(node.op, ast.USub) else x)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+            x, y = result(node.left), result(node.right)
+            if x is None or y is None:
+                return None
+            if isinstance(node.op, ast.Div):
+                return x / y if y else None
+            return x + y if isinstance(node.op, ast.Add) else x - y if isinstance(node.op, ast.Sub) else x * y
+        return None  # ** and // are Python, not Lua
+    try:
+        x = result(ast.parse(code.strip(), mode='eval').body)
+    except (SyntaxError, ValueError, OverflowError, RecursionError, MemoryError):
+        return None
+    return None if x is None or x != x or x in (float('inf'), float('-inf')) else '%.14g' % x
 
 
 def cut(text, limit):
@@ -300,7 +390,18 @@ def _game_sources(game_dir: Path):
     files += _loc_files(game_dir)
     for folder in DLC_DIRS:
         files += sorted((Path(game_dir) / folder).glob('*/*.dlc'))
+    # Read outside common/: character templates, state resources and the wiki copy.
+    files += _history_files(game_dir, 'general') + _history_files(game_dir, 'states') + _wiki_files(game_dir)
     return files
+
+
+def _history_files(game_dir: Path, sub):
+    return sorted((Path(game_dir) / 'history' / sub).glob('*.txt'))
+
+
+def _wiki_files(game_dir: Path):
+    # Article pages only: Category:, File: and Special: pages (%3A in the name) are never read.
+    return [p for p in sorted((Path(game_dir) / 'wiki').glob('*.html')) if '%3A' not in p.name]
 
 
 DLC_DIRS = ('dlc', 'integrated_dlc')
@@ -314,6 +415,35 @@ WIKI_WARNING = ('From the wiki copy inside the game folder, written in 2016 befo
                 'version. Prefer the game files (any other kind) and say when an answer rests on this page.')
 TAG_PREFIX = re.compile(r'[A-Z][A-Z0-9]{2}_')
 UNSET = object()
+CHARACTER_ROLES = ('country_leader', 'advisor', 'corps_commander', 'field_marshal', 'navy_leader', 'scientist')
+
+
+class Definitions(dict):
+    """{key: record} of one kind of definition. The folders indexed as game_definition share one
+    set of keys, and the game uses some keys twice (a peace action category and a peace cost
+    modifier are both `belonged_to_someone_else`). The first record stays under its key, so
+    `defs[key]` and `defs.get(key)` answer as a plain dict does; every later record of that key
+    is kept in `more`, and items() yields those as well, so a lookup or a text search over the
+    kind sees each definition with its own folder and file."""
+
+    def __init__(self):
+        super().__init__()
+        self.more = {}
+
+    def add(self, key, record):
+        if key in self:
+            self.more.setdefault(key, []).append(record)
+        else:
+            self[key] = record
+
+    def all(self, key):
+        return ([self[key]] if key in self else []) + self.more.get(key, [])
+
+    def items(self):
+        yield from super().items()
+        for key, records in self.more.items():
+            for record in records:
+                yield key, record
 
 
 class GameData:
@@ -325,12 +455,16 @@ class GameData:
         # A lookup that finds nothing says so instead of looking like "does not exist".
         self.skipped: list[dict] = []
 
-    def _skip(self, path, reason, key=None):
+    def _rel(self, path):
+        """The path inside the game folder, with forward slashes on every system: it is shown
+        to the model and matched against the `category` filter, which is written with slashes."""
         try:
-            file = str(Path(path).relative_to(self.game_dir))
+            return Path(path).relative_to(self.game_dir).as_posix()
         except ValueError:
-            file = str(path)
-        row = dict(file=file, reason=reason)
+            return Path(path).as_posix()
+
+    def _skip(self, path, reason, key=None):
+        row = dict(file=self._rel(path), reason=reason)
         if key is not None:
             row['key'] = str(key)
         if row not in self.skipped:
@@ -343,14 +477,54 @@ class GameData:
             self._skip(p, reason)
         return text
 
+    def _parse(self, path):
+        """The parsed top level of one game script file, or None when it is missing, unreadable
+        or cannot be parsed. Whatever was not read as written is recorded in `skipped`."""
+        text = self._text(path)
+        if text is None:
+            return None
+        repairs = []
+        try:
+            root = lenient_parse(text, repairs)
+        except CopilotError as ex:
+            self._skip(path, f'the file cannot be parsed ({parse_problem(ex)})')
+            return None
+        if repairs:
+            self._skip(path, f'{REPAIRED} ({", ".join(repairs)}): definitions after the damage may be missing or attached to the wrong block')
+        return root
+
+    def _sound_children(self, top, path, label=None):
+        """(key, block) of the child blocks of `top` that parse all the way down. Blocks parse
+        lazily, so a reader that hands out a block with a typo inside fails later, in whichever
+        tool reads that block; the ones left out are recorded, as the index records them."""
+        try:
+            children = top.children()
+        except CopilotError:
+            self._skip(path, 'a block in this file cannot be parsed', label)
+            return []
+        out = []
+        for key, block in children:
+            if sound(block):
+                out.append((key, block))
+            else:
+                self._skip(path, 'a definition in this file cannot be parsed', key)
+        return out
+
     def skipped_report(self, limit=5):
         """What was left out of the index, for status and for lookups without a hit."""
         self.index()
         self.localisation()
         if not self.skipped:
             return None
-        return dict(count=len(self.skipped), items=self.skipped[:limit],
-                    note='These game files or definitions could not be read and are missing from lookups and rule checks.')
+        # What could not be read at all comes first; a file that was read after a repair is the lesser problem.
+        rows = sorted(self.skipped, key=lambda row: row['reason'].startswith(REPAIRED))
+        repaired = sum(row['reason'].startswith(REPAIRED) for row in rows)
+        out = dict(count=len(rows), items=rows[:limit],
+                   note='These game files or definitions could not be read and are missing from lookups and rule checks.'
+                        + (' A repaired file was read, but definitions after its damage can be missing or misplaced.' if repaired else ''))
+        if repaired:
+            out['repaired_count'] = repaired
+        return out
 
     def localisation(self) -> dict[str, str]:
         if self._loc is None:
@@ -408,7 +582,7 @@ class GameData:
             if res is not None:
                 row['resources'] = {k: v for k, v in res.scalars().items() if isinstance(v, (int, float))}
             out.append(row)
-        return out[:12]
+        return out
 
     def idea_name(self, key):
         """The in-game name of an idea or national spirit, following its `name = LOC_KEY` field when the key has no text."""
@@ -418,7 +592,9 @@ class GameData:
     def index(self):
         if self._index is not None:
             return self._index
-        idx = {k: {} for k in KINDS}
+        idx = {k: Definitions() for k in KINDS}
+        if not (self.game_dir / 'common').is_dir():
+            self._skip(self.game_dir / 'common', 'this folder is missing, so no game rules can be read from the game folder')
 
         screened = {}
 
@@ -426,11 +602,13 @@ class GameData:
             # A definition with a typo anywhere inside is left out and reported, so it
             # cannot fail later inside an unrelated tool. A file is screened once; only
             # a file with something suspicious has its definitions checked one by one.
+            # The text is kept next to its verdict: an id is unique only among live
+            # objects, and the text of a file from which nothing is kept is freed.
             text = block.text
             flagged = screened.get(id(text))
             if flagged is None:
-                flagged = screened[id(text)] = suspicious(text)
-            if not flagged or sound(block):
+                flagged = screened[id(text)] = (text, suspicious(text))
+            if not flagged[1] or sound(block):
                 return True
             self._skip(path, 'a definition in this file cannot be parsed', key)
             return False
@@ -448,24 +626,37 @@ class GameData:
 
         def add(kind, key, block, path, extra=None, **fixed):
             # `key` is the definition's name, or a function that reads it from the block
-            # (a focus `id`), called only once the block is known to parse.
+            # (a focus `id`), called only once the block is known to parse: reading a field
+            # parses the block, and a typo in it must end as a skipped definition, not as an
+            # error out of the index.
             if not usable(block, path, key if isinstance(key, str) else fixed.get('tree')):
                 return
             if callable(key):
                 key = key(block)
-            if not isinstance(key, str) or key.startswith('@') or key in idx[kind]:
+            if not isinstance(key, str) or key.startswith('@'):
                 return
-            idx[kind][key] = dict(block=block, file=str(path.relative_to(self.game_dir)), **fixed, **(extra(block) if extra else {}))
+            defs = idx[kind]
+            # A key defined again is the same definition in a later file, except among the
+            # common/ folders that share the kind game_definition: there it is another definition.
+            if key not in defs or kind == 'game_definition':
+                defs.add(key, dict(block=block, file=self._rel(path), **fixed, **(extra(block) if extra else {})))
 
         def roots(sub):
             for path in self._files(sub):
-                text = self._text(path)
-                if text is None:
-                    continue
-                try:
-                    yield path, lenient_parse(text)
-                except CopilotError as ex:
-                    self._skip(path, f'the file cannot be parsed ({ex.message})')
+                root = self._parse(path)
+                if root is not None:
+                    yield path, root
+
+        def wrapped(root, name, path):
+            # The definitions inside every `name = { … }` block of a file. The game reads each
+            # such block, not only the first.
+            for wrapper in root.blocks(name):
+                yield from kids(wrapper, path, name) or []
+
+        def person(key=None):
+            # Name and roles of a character or a character template, read once the block is known to parse.
+            return lambda b: dict(name_key=b.get('name') if isinstance(b.get('name'), str) else key or b.get('token_base'),
+                                  roles=[r for r in CHARACTER_ROLES if b.block(r) is not None] or None)
 
         for path, root in roots('decisions'):
             for category, cat in root.children():
@@ -506,54 +697,47 @@ class GameData:
             for key in seen:
                 shared[key].setdefault('trees', []).append(tree_id)
         for path, root in roots('ideas'):
-            for category, cat in kids(root.block('ideas'), path, 'ideas') or []:
+            for category, cat in wrapped(root, 'ideas', path):
                 for key, block in kids(cat, path, category) or []:
                     add('idea', key, block, path, lambda b: dict(name_key=b.get('name')) if isinstance(b.get('name'), str) else {}, category=category)
         # Characters (country leaders, advisors, generals): characters = { KEY = { name = … } }.
         for path, root in roots('characters'):
-            for key, block in kids(root.block('characters'), path, 'characters') or []:
-                roles = [r for r in ('country_leader', 'advisor', 'corps_commander', 'field_marshal', 'navy_leader', 'scientist') if block.block(r) is not None]
-                add('character', key, block, path, name_key=block.get('name') if isinstance(block.get('name'), str) else key, roles=roles or None)
+            for key, block in wrapped(root, 'characters', path):
+                add('character', key, block, path, person(key))
         # Generic and shared character templates (history/general/*.txt: generate_character = { token_base = … }).
-        gen_dir = self.game_dir / 'history' / 'general'
-        if gen_dir.is_dir():
-            for path in sorted(gen_dir.glob('*.txt')):
-                text = self._text(path)
-                if text is None:
-                    continue
-                try:
-                    root = lenient_parse(text)
-                except CopilotError as ex:
-                    self._skip(path, f'the file cannot be parsed ({ex.message})')
-                    continue
-                for container in [root] + [b for _, b in root.children()]:
-                    for gc in container.blocks('generate_character'):
-                        key = gc.get('token_base')
-                        if not isinstance(key, str) or key in idx['character']:
-                            continue
-                        roles = [r for r in ('country_leader', 'advisor', 'corps_commander', 'field_marshal', 'navy_leader', 'scientist') if gc.block(r) is not None]
-                        add('character', key, gc, path, name_key=gc.get('name') if isinstance(gc.get('name'), str) else key, roles=roles or None)
-        # Events (events/*.txt): country/news/state/unit leader events by id, named by their title.
-        for path in sorted((self.game_dir / 'events').glob('*.txt')):
-            text = self._text(path)
-            if text is None:
+        for path in _history_files(self.game_dir, 'general'):
+            root = self._parse(path)
+            if root is None:
                 continue
-            try:
-                root = lenient_parse(text)
-            except CopilotError as ex:
-                self._skip(path, f'the file cannot be parsed ({ex.message})')
+            for label, container in [(None, root)] + root.children():
+                try:
+                    templates = container.blocks('generate_character')
+                except CopilotError:
+                    self._skip(path, 'a block in this file cannot be parsed', label)
+                    continue
+                for gc in templates:
+                    add('character', lambda b: b.get('token_base'), gc, path, person())
+        # Events (events/*.txt): country/news/state/unit leader events by id, named by their title.
+        def event_id(b):
+            eid = b.get('id')
+            return str(eid) if isinstance(eid, (str, int)) else None
+
+        def event_title(b):
+            title = b.get('title')
+            if title is None and b.block('title') is not None:
+                title = b.block('title').get('text')
+            return dict(name_key=title if isinstance(title, str) else None)
+
+        for path in sorted((self.game_dir / 'events').glob('*.txt')):
+            root = self._parse(path)
+            if root is None:
                 continue
             for etype, block in root.children():
-                if not etype.endswith('_event'):
-                    continue
-                eid = block.get('id')
-                title = block.get('title')
-                if title is None and block.block('title') is not None:
-                    title = block.block('title').get('text')
-                if isinstance(eid, (str, int)):
-                    add('event', str(eid), block, path, name_key=title if isinstance(title, str) else None, event_type=etype)
+                # A block without a key (`country_event { … }`, the `=` forgotten) is not an event.
+                if isinstance(etype, str) and etype.endswith('_event'):
+                    add('event', event_id, block, path, event_title, event_type=etype)
         for path, root in roots('technologies'):
-            for key, block in kids(root.block('technologies'), path, 'technologies') or []:
+            for key, block in wrapped(root, 'technologies', path):
                 add('technology', key, block, path)
         # Technologies point forward only (path = { leads_to_tech = X }); the reverse answers
         # "what must I research first". A technology no other one leads to is a root of its folder.
@@ -584,15 +768,9 @@ class GameData:
                     add('subdoctrine', key, block, path, lambda b: dict(track=b.get('track'), name_key=b.get('name'), desc_key=b.get('description')), folder=sub)
         # Strait/canal passage rules (map/adjacency_rules.txt), keyed by their name.
         path = self.game_dir / 'map' / 'adjacency_rules.txt'
-        text = self._text(path)
-        if text:
-            try:
-                rules = lenient_parse(text).blocks('adjacency_rule')
-            except CopilotError as ex:
-                rules = []
-                self._skip(path, f'the file cannot be parsed ({ex.message})')
-            for b in rules:
-                add('adjacency_rule', lambda b: b.get('name'), b, path, lambda b: dict(name_key=b.get('name')))
+        root = self._parse(path)
+        for b in (root.blocks('adjacency_rule') if root is not None else []):
+            add('adjacency_rule', lambda b: b.get('name'), b, path, lambda b: dict(name_key=b.get('name')))
         for path, root in roots('occupation_laws'):
             for key, block in root.children():
                 add('occupation_law', key, block, path)
@@ -600,16 +778,16 @@ class GameData:
             for key, block in root.children():
                 add('compliance_modifier', key, block, path)
         for path, root in roots('buildings'):
-            for key, block in kids(root.block('buildings'), path, 'buildings') or []:
+            for key, block in wrapped(root, 'buildings', path):
                 add('building', key, block, path)
         for path, root in roots('state_category'):
-            for key, block in kids(root.block('state_categories'), path, 'state_categories') or []:
+            for key, block in wrapped(root, 'state_categories', path):
                 add('state_category', key, block, path)
         # Special projects (1.19 facilities): sp_* = { specialization = … special_project_parent = { … } }.
         # A country can have its own name for a project (USA_sp_naval_nuclear_submarine = "USS Nautilus Program").
         for path, root in roots('special_projects/projects'):
             for key, block in root.children():
-                if isinstance(block, Block) and block.get('specialization') is not None:
+                if usable(block, path, key) and block.get('specialization') is not None:
                     add('special_project', key, block, path, lambda b: dict(specialization=b.get('specialization'),
                         parents=[x for x in (b.block('special_project_parent').bare() if b.block('special_project_parent') is not None else []) if isinstance(x, str)] or None))
         if idx['special_project']:
@@ -624,49 +802,67 @@ class GameData:
                     if isinstance(block, Block):
                         add(kind, key, block, path)
         # Everything else in common/ that is a rule (MIOs, dynamic modifiers, on_actions, equipment, game rules …).
-        # Two passes: a wrapper key (sub_units, leader_traits, peace_action_modifiers, types) is a container in
-        # every file of its folder once one file of that folder holds several definitions in it, so a file
-        # that holds a single one (common/units/anti-air.txt: sub_units = { anti_air = { … } }) indexes
-        # anti_air rather than the wrapper.
-        parsed = []
-        for path in _generic_files(self.game_dir):
-            text = self._text(path)
-            if text is None:
-                continue
+        # A top-level block is a definition, unless its key is a wrapper whose children are the
+        # definitions (sub_units = { infantry = { … } }). A wrapper outside CONTAINERS is told by
+        # its shape, never by how few blocks its file holds: it holds nothing but differently
+        # named blocks, none of them a rule block such as `allowed` or `modifier`, and it is the
+        # only block of its file or the top-level key of several files of its folder. A lone
+        # definition (a dynamic modifier, one or two organisations in a country's file) has plain
+        # fields, rule blocks or a repeated key such as `trait`, and stays itself.
+        # Once a key is a wrapper it is one in every file of its folder, so a file that holds a
+        # single definition (common/units/anti-air.txt: sub_units = { anti_air = { … } })
+        # indexes anti_air rather than the wrapper.
+        def only_named_blocks(block):
             try:
-                root = lenient_parse(text)
-            except CopilotError as ex:
-                self._skip(path, f'the file cannot be parsed ({ex.message})')
+                entries = block.entries()
+            except CopilotError:
+                return False  # reported when the block is added
+            keys = [e.key for e in entries]
+            return (len(keys) >= 2 and len(set(keys)) == len(keys) and not RULE_BLOCKS.intersection(keys)
+                    and all(isinstance(e.key, str) and isinstance(e.value, Block) for e in entries))
+
+        parsed, seen_in = [], {}
+        for path in _generic_files(self.game_dir):
+            root = self._parse(path)
+            if root is None:
                 continue
             folder = path.relative_to(self.game_dir / 'common').parent.as_posix()
-            entries = [(k, b) for k, b in root.children() if isinstance(b, Block)]
-            rows = []
-            for key, block in entries:
-                if key == 'technology_sharing_group' and isinstance(block.get('id'), str):
-                    rows.append((key, block, None))
-                    continue
-                inner = kids(block, path, key) if key in CONTAINERS or len(entries) <= 2 else None
-                rows.append((key, block, inner if inner and all(isinstance(b, Block) for _, b in inner) else None))
-            parsed.append((path, folder, rows))
-        wrappers = {(folder, key) for _, folder, rows in parsed for key, _, inner in rows if inner and len(inner) >= 2}
-        for path, folder, rows in parsed:
-            for key, block, inner in rows:
-                if key == 'technology_sharing_group' and isinstance(block.get('id'), str):
-                    add('game_definition', block.get('id'), block, path,
+            tops = root.children()
+            parsed.append((path, folder, tops))
+            for key in {k for k, _ in tops}:
+                seen_in[(folder, key)] = seen_in.get((folder, key), 0) + 1
+        wrappers = {(folder, key) for _, folder, tops in parsed for key, block in tops
+                    if isinstance(key, str) and key not in CONTAINERS and key not in ID_NAMED and (len(tops) == 1 or seen_in[(folder, key)] >= 2) and only_named_blocks(block)}
+        for path, folder, tops in parsed:
+            for key, block in tops:
+                if key in ID_NAMED:
+                    add('game_definition', lambda b, key=key: b.get('id') if isinstance(b.get('id'), str) else key, block, path,
                         lambda b: {k: v for k, v in (('name_key', b.get('name')), ('desc_key', b.get('desc'))) if isinstance(v, str)},
                         folder=folder, category=key)
-                elif inner and (len(inner) >= 2 or key in CONTAINERS or (folder, key) in wrappers):
-                    for ik, ib in inner:
-                        prev = idx['game_definition'].get(ik)
-                        if folder == 'on_actions' and prev is not None and prev.get('folder') == 'on_actions':
-                            # The game runs every file's block of one on_action (on_send_volunteers is in 00_, 07_nsb_,
-                            # 12_wuw_ and 13_goe_on_actions); keep them all, not only the first.
-                            prev['block'] = Block(prev['block'].raw(10 ** 8) + '\n' + ib.raw(10 ** 8))
-                            prev['also_in'] = prev.get('also_in', []) + [str(path.relative_to(self.game_dir))]
-                            continue
-                        add('game_definition', ik, ib, path, folder=folder, category=key)
-                else:
+                    continue
+                inner = kids(block, path, key) if key in CONTAINERS or (folder, key) in wrappers else None
+                if not inner:
                     add('game_definition', key, block, path, folder=folder)
+                    continue
+                if key == 'continuous_focus_palette':
+                    # Every continuous focus is written `focus = { id = … }`; the palette's other
+                    # blocks (country, position) describe the palette and are not definitions.
+                    palette = block.get('id')
+                    for ik, ib in inner:
+                        if ik == 'focus':
+                            add('game_definition', lambda b: b.get('id'), ib, path, folder=folder, category=key,
+                                **({'tree': palette} if isinstance(palette, str) else {}))
+                    continue
+                for ik, ib in inner:
+                    prev = next((r for r in idx['game_definition'].all(ik) if r.get('folder') == 'on_actions'), None) if folder == 'on_actions' else None
+                    if prev is None:
+                        add('game_definition', ik, ib, path, folder=folder, category=key)
+                    elif usable(ib, path, ik):
+                        # The game runs every file's block of one on_action (on_send_volunteers is in 00_, 07_nsb_,
+                        # 12_wuw_ and 13_goe_on_actions); keep them all, not only the first, and name every file.
+                        prev['block'] = Block(prev['block'].raw(10 ** 8) + '\n' + ib.raw(10 ** 8))
+                        prev['also_in'] = prev.get('also_in', []) + [self._rel(path)]
+                        prev['file'] = ', '.join(dict.fromkeys(prev['file'].split(', ') + prev['also_in']))
         # The game's own documentation (documentation/*.md): every trigger, effect, modifier, dynamic
         # variable, console command and script concept with its description.
         for path in _doc_files(self.game_dir):
@@ -681,7 +877,7 @@ class GameData:
                     key = re.sub(r'<[^>]+>', '', head).strip().strip('`')
                     rec = idx['documentation'].get(key)
                     if rec is None:
-                        idx['documentation'][key] = dict(text='\n'.join(lines).strip(), file=str(path.relative_to(self.game_dir)), doc=doc, scopes=[scope] if scope else [])
+                        idx['documentation'][key] = dict(text='\n'.join(lines).strip(), file=self._rel(path), doc=doc, scopes=[scope] if scope else [])
                     elif scope and scope not in rec['scopes']:
                         rec['scopes'].append(scope)
             for line in text.splitlines():
@@ -699,15 +895,28 @@ class GameData:
         # A value that opens `{` without closing it on the line is a list: its lines
         # (values and their comments) are kept up to the matching `}`.
         path = self.game_dir / 'common' / 'defines' / '00_defines.lua'
-        file = str(path.relative_to(self.game_dir))
+        file = self._rel(path)
         table = None
         open_list = None  # (index record, lines so far, brace depth) of an unfinished list
+        in_comment = False  # inside a --[[ … ]] block comment, which can span lines
         for line in (self._text(path) or '').splitlines():
+            if in_comment:
+                end = line.find(']]')
+                if end < 0:
+                    continue
+                line, in_comment = line[end + 2:], False
             m = DEFINE_TABLE.match(line)
             if m:
                 table, open_list = m.group(1), None
                 continue
             code, comment = _lua_comment(line)
+            if line.startswith('--[[', len(code)):
+                # Lua ignores everything up to `]]`: a constant in there does not exist.
+                end = line.find(']]', len(code))
+                if end < 0:
+                    in_comment, comment = True, ''
+                else:
+                    code, comment = _lua_comment(code + line[end + 2:])
             if open_list is not None:
                 rec, parts, depth = open_list
                 depth += code.count('{') - code.count('}')
@@ -718,9 +927,15 @@ class GameData:
                 open_list = (rec, parts, depth) if depth > 0 else None
             # AI weighting tables are not rules a player can act on.
             m = DEFINE_LINE.match(code) if table and table not in ('NDefines', 'NAI', 'NAITheatre') else None
-            name = f'{table}.{m.group(1)}' if m and m.group(2) else None
-            if name and name not in idx['define']:
-                value = m.group(2)
+            value = m.group(2).rstrip() if m else ''
+            name = f'{table}.{m.group(1)}' if value else None
+            # Lua keeps the last assignment of a name. Inside an unfinished list a name is a
+            # field of that list, which must not replace a constant of the table.
+            if name and (name not in idx['define'] or open_list is None):
+                computed = lua_arithmetic(value.rstrip(',').strip())
+                if computed is not None:
+                    # The number the game uses comes first, where every reader looks; the expression stays visible.
+                    value, comment = computed, f'= {value.rstrip(",").strip()}' + (f'; {comment}' if comment else '')
                 tail = f'  -- {comment}' if comment else ''
                 depth = value.count('{') - value.count('}')
                 rec = idx['define'][name] = dict(text=(value if depth > 0 else value.rstrip(',').strip()) + tail, file=file)
@@ -768,12 +983,9 @@ class GameData:
         if getattr(self, '_unit_widths', None) is None:
             out = {}
             for path in sorted((self.game_dir / 'common' / 'units').glob('*.txt')):
-                try:
-                    root = lenient_parse(_read(path) or '')
-                except CopilotError:
-                    continue
-                for sub in root.blocks('sub_units'):
-                    for key, b in sub.children():
+                root = self._parse(path)
+                for sub in (root.blocks('sub_units') if root is not None else []):
+                    for key, b in self._sound_children(sub, path, 'sub_units'):
                         width = b.get('combat_width')
                         if isinstance(width, (int, float)) and not isinstance(width, bool):
                             out[key] = width
@@ -782,17 +994,15 @@ class GameData:
 
     def _named_blocks(self, sub, container=None):
         # {key: block} of every top-level definition in common/<sub>/*.txt (inside `container = { }` when given).
+        # Only definitions that parse all the way down: the callers read fields of these blocks later.
         out = {}
         for path in self._files(sub):
-            try:
-                root = lenient_parse(_read(path) or '')
-            except CopilotError:
-                self._skip(path, 'the file cannot be parsed')
+            root = self._parse(path)
+            if root is None:
                 continue
             for top in ([root] if container is None else root.blocks(container)):
-                for key, block in top.children():
-                    if isinstance(block, Block):
-                        out.setdefault(key, block)
+                for key, block in self._sound_children(top, path, container):
+                    out.setdefault(key, block)
         return out
 
     def static_modifiers(self):
@@ -852,27 +1062,48 @@ class GameData:
             self._idea_costs = costs
         return self._idea_costs
 
-    def mio_traits(self, org):
-        """{trait token: {name, bonus}} of a military industrial organisation: its own traits and those of
-        the organisation it includes (`include = generic_ship_organization`), with the organisation's own
-        `override_trait` fields on top. bonus = the trait's saved-rule blocks as text."""
+    def _mio_chain(self, org):
+        # An organisation and the ones it includes (`include = generic_ship_organization`), the base last.
         if getattr(self, '_mio', None) is None:
             self._mio, self._mio_traits = self._named_blocks('military_industrial_organization/organizations'), {}
-        if org in self._mio_traits:
-            return self._mio_traits[org]
         chain, key = [], org
         while isinstance(key, str) and key in self._mio and key not in chain and len(chain) < 6:
             chain.append(key)
             key = self._mio[key].get('include')
-        fields = {}
+        return chain
+
+    def mio_traits(self, org):
+        """{trait token: {name, bonus}} of a military industrial organisation: its own traits and those of
+        the organisation it includes (`include = generic_ship_organization`), with the organisation's own
+        `override_trait` fields on top and without what it takes away again (`remove_trait`,
+        `delete_included_values`), as mio_org_modifiers() reads them. bonus = the trait's saved-rule
+        blocks as text; bonus_truncated marks a text that was shortened."""
+        chain = self._mio_chain(org)
+        if org in self._mio_traits:
+            return self._mio_traits[org]
+        fields, initial = {}, set()
         for name in reversed(chain):
-            for kind, b in self._mio[name].children():
+            blk = self._mio[name]
+            deleted = blk.block('delete_included_values')
+            if deleted is not None and 'initial_trait' in deleted.bare():
+                for token in initial:
+                    fields.pop(token, None)
+                initial = set()
+            for removed in blk.blocks('remove_trait'):
+                for token in removed.bare():
+                    fields.pop(token, None)
+            for kind, b in blk.children():
                 if kind not in ('initial_trait', 'trait', 'add_trait', 'override_trait') or not isinstance(b, Block):
                     continue
                 token = b.get('token') or (b.get('name') if kind == 'initial_trait' else None)
                 if not isinstance(token, str):
                     continue
                 have = fields.setdefault(token, {})
+                if kind == 'initial_trait':
+                    initial.add(token)
+                elif kind == 'override_trait' and b.block('delete_included_values') is not None:
+                    for gone in b.block('delete_included_values').bare():
+                        have.pop(gone, None)
                 for e in b.entries():
                     if e.key in ('name', 'limit_to_equipment_type', 'equipment_bonus', 'production_bonus', 'organization_modifier'):
                         have[e.key] = e.value
@@ -880,7 +1111,9 @@ class GameData:
         for token, have in fields.items():
             parts = [f'{k} = {{ {render(v)} }}' for k, v in have.items() if k != 'name' and isinstance(v, Block)]
             label = have.get('name') if isinstance(have.get('name'), str) else token
-            out[token] = dict(name=self.name(label) or self.name(token), bonus=cut(' '.join(parts), 260)[0] if parts else None)
+            row = out[token] = dict(name=self.name(label) or self.name(token), bonus=None)
+            if parts:
+                put(row, 'bonus', ' '.join(parts), 260)
         self._mio_traits[org] = out
         return out
 
@@ -888,15 +1121,10 @@ class GameData:
         """{'initial': {mod: num}, 'traits': {token: {mod: num}}} from a military industrial organisation's
         `organization_modifier` blocks (including inherited `include` chain, `override_trait`, `remove_trait`
         and `delete_included_values`)."""
-        if getattr(self, '_mio', None) is None:
-            self._mio, self._mio_traits = self._named_blocks('military_industrial_organization/organizations'), {}
         cache = self.__dict__.setdefault('_mio_org_mods', {})
         if org in cache:
             return cache[org]
-        chain, key = [], org
-        while isinstance(key, str) and key in self._mio and key not in chain and len(chain) < 6:
-            chain.append(key)
-            key = self._mio[key].get('include')
+        chain = self._mio_chain(org)
         initial = {}
         traits = {}
         for name in reversed(chain):
@@ -958,31 +1186,27 @@ class GameData:
     def _equipment_rules(self):
         if getattr(self, '_eq_rules', None) is None:
             defs, mods = {}, {}
+            # Only definitions that parse all the way down, as in the index: a hull or a module with a
+            # typo is left out and reported instead of failing the tool that shows a design built on it.
             for path in sorted((self.game_dir / 'common' / 'units' / 'equipment').glob('*.txt')):
-                try:
-                    root = lenient_parse(self._text(path) or '')
-                except CopilotError:
-                    continue
+                root = self._parse(path)
                 for container in ('equipments', 'duplicate_archetypes'):
-                    for top in root.blocks(container):
-                        for k, b in top.children():
-                            if isinstance(b, Block):
-                                defs.setdefault(k, b)
+                    for top in (root.blocks(container) if root is not None else []):
+                        for k, b in self._sound_children(top, path, container):
+                            defs.setdefault(k, b)
             for path in sorted((self.game_dir / 'common' / 'units' / 'equipment' / 'modules').glob('*.txt')):
-                try:
-                    root = lenient_parse(self._text(path) or '')
-                except CopilotError:
-                    continue
-                for top in root.blocks('equipment_modules'):
-                    for k, b in top.children():
-                        if isinstance(b, Block):
-                            mods.setdefault(k, b)
+                root = self._parse(path)
+                for top in (root.blocks('equipment_modules') if root is not None else []):
+                    for k, b in self._sound_children(top, path, 'equipment_modules'):
+                        mods.setdefault(k, b)
             self._eq_rules = (defs, mods)
         return self._eq_rules
 
     def equipment_design_stats(self, archetype, modules, bonus=None):
         """Computed base and mission-adjusted stats of a modular equipment design (aircraft, ship, tank)
-        from its chassis/hull chain in common/units/equipment and its modules in common/units/equipment/modules."""
+        from its chassis/hull chain in common/units/equipment and its modules in common/units/equipment/modules.
+        A module the installed files do not define (another game version or DLC set, a file that could not
+        be read) adds nothing: the sums are then too low, which stats_partial and modules_not_found say."""
         if not modules or not isinstance(modules, dict):
             return None
         defs, mods = self._equipment_rules()
@@ -1009,11 +1233,14 @@ class GameData:
                         res[k] = v
         add, avg_sum, avg_cnt, mul = {}, {}, {}, {}
         m_add, m_avg_sum, m_avg_cnt, m_mul = {}, {}, {}, {}
+        not_found = []
         for slot, mod_key in modules.items():
             if not isinstance(mod_key, str) or mod_key in ('empty', ''):
                 continue
             mb = mods.get(mod_key)
             if mb is None:
+                if mod_key not in not_found:
+                    not_found.append(mod_key)
                 continue
             for k, v in (mb.block('add_stats').scalars().items() if mb.block('add_stats') is not None else ()):
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -1073,6 +1300,11 @@ class GameData:
             out['mission_stats'] = mission_stats
         if res:
             out['resources'] = res
+        if not_found:
+            out['stats_partial'] = True
+            out['modules_not_found'] = not_found
+            out['stats_note'] = ('The installed game files do not define the modules in modules_not_found, so their stats, cost and '
+                                 'resources are not in these sums: the real values differ.')
         return out
 
     def focus_successors(self):
@@ -1087,24 +1319,40 @@ class GameData:
             self._focus_next = out
         return self._focus_next
 
+    # Scopes inside a focus reward that hand what follows to another country (GER = { … },
+    # every_other_country = { … }, overlord = { … }) or to something only the running game
+    # knows (event_target:x, var:x). State scopes are not listed: buildings and cores are
+    # given to the focus country's own states that way. AND / NOT match the tag pattern as
+    # well; they are trigger blocks and hold no effect.
+    FOREIGN_SCOPE = re.compile(r'[A-Z][A-Z0-9]{2}\Z|(?:every|random|all|any)_\w*countr\w*\Z|\w+_country\Z'
+                               r'|(?:overlord|faction_leader)\Z|event_target:|var:')
+    # Deeper than any real script; a walk stops there instead of running out of stack.
+    MAX_NESTING = 64
+
     def focus_gives(self, key):
         """Short labels for the high-value effects in a focus reward (research slot, wargoal …), read through
-        if/else blocks and the scripted effects the reward calls. Empty when it has none of them."""
-        rec, scripted, found = self.index()['focus'].get(key), self.index().get('scripted_effect', {}), []
+        if/else blocks and the scripted effects the reward calls. Only what the country taking the focus
+        gets: effects inside another country's scope are left out, and an effect that sits inside
+        random_list / random is labelled "chance of …". Empty when it has none of them."""
+        rec, scripted = self.index()['focus'].get(key), self.index().get('scripted_effect', {})
+        sure, maybe = [], []
 
-        def walk(b, depth):
+        def walk(b, depth, chance, level):
             for e in b.entries():
                 label = FOCUS_GIVES.get(e.key)
-                if label and label not in found:
-                    found.append(label)
+                into = maybe if chance else sure
+                if label and label not in into:
+                    into.append(label)
                 if isinstance(e.value, Block):
-                    walk(e.value, depth)
+                    k = e.key or ''
+                    if level < self.MAX_NESTING and not self.FOREIGN_SCOPE.match(k):
+                        walk(e.value, depth, chance or k in ('random_list', 'random'), level + 1)
                 elif e.key in scripted and depth < 2 and isinstance(scripted[e.key].get('block'), Block):
-                    walk(scripted[e.key]['block'], depth + 1)
+                    walk(scripted[e.key]['block'], depth + 1, chance, level + 1)
         reward = rec['block'].block('completion_reward') if rec else None
         if reward is not None:
-            walk(reward, 0)
-        return found
+            walk(reward, 0, False, 0)
+        return sure + [f'chance of {x}' for x in maybe if x not in sure]
 
     def focus_leads_to(self, key):
         """The focuses a focus is a prerequisite of: name, what they give, and what else they need
@@ -1119,17 +1367,29 @@ class GameData:
             groups = [[f for f in g.values('focus') if isinstance(f, str)] for g in index[nxt]['block'].blocks('prerequisite')]
             other = [' or '.join(label(f) for f in g) for g in groups if g and key not in g]
             same = [label(f) for g in groups if key in g for f in g if f != key]
-            if other:
-                row['also_needs'] = other[:4]
-            if same:
-                row['or_instead'] = same[:4]
+            for field, names in (('also_needs', other), ('or_instead', same)):
+                if names:
+                    row[field] = names[:4]
+                    if len(names) > 4:
+                        row[field + '_total'] = len(names)
             rows.append(row)
         return rows
 
+    # A Lua number as the defines write it: 4, 0.25, .5, 1e-5, 2.5e+3.
+    LUA_NUMBER = r'-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?'
+
+    def _define_code(self, name):
+        """The value of an engine constant without its `-- comments`, or None when it is absent. The
+        index keeps the comments for display; a number inside one ("was 3 before") is not a value."""
+        rec = self.index()['define'].get(name)
+        if not rec:
+            return None
+        return '\n'.join(_lua_comment(line)[0] for line in rec['text'].splitlines())
+
     def define_number(self, name, default=None):
         """A numeric engine constant ("NCountry.AUTONOMOUS_TOTAL_SCORE"), or default when absent or not a number."""
-        rec = self.index()['define'].get(name)
-        m = re.match(r'\s*(-?[0-9.]+)', rec['text']) if rec else None
+        code = self._define_code(name)
+        m = re.match(r'\s*(' + self.LUA_NUMBER + ')', code) if code is not None else None
         try:
             return float(m.group(1)) if m else default
         except ValueError:
@@ -1137,15 +1397,17 @@ class GameData:
 
     def define_numbers(self, name):
         """A numeric engine constant or table of them ("{ 3 }") as a list of numbers; [] when absent."""
-        rec = self.index()['define'].get(name)
-        if not rec:
+        code = self._define_code(name)
+        if code is None:
             return []
-        text = rec['text']
-        m = re.match(r'\s*\{([^}]*)\}', text)
-        body = m.group(1) if m else (re.match(r'\s*(-?[0-9.]+)', text) or [None, ''])[1] or ''
+        m = re.match(r'\s*\{([^}]*)\}', code)
+        body = m.group(1) if m else (re.match(r'\s*(' + self.LUA_NUMBER + ')', code) or [None, ''])[1] or ''
         out = []
-        for x in re.findall(r'-?[0-9]+(?:\.[0-9]+)?', body):
-            out.append(int(x) if re.fullmatch(r'-?[0-9]+', x) else float(x))
+        for x in re.findall(self.LUA_NUMBER, body):
+            try:
+                out.append(int(x) if re.fullmatch(r'-?[0-9]+', x) else float(x))
+            except ValueError:
+                continue
         return out
 
     def direct_definitions(self, folder, wrapper=None):
@@ -1163,8 +1425,8 @@ class GameData:
                     continue
                 tops = [b for b in root.blocks(wrapper)] if wrapper else [root]
                 for top in tops:
-                    for k, b in top.children():
-                        if isinstance(b, Block) and k not in out:
+                    for k, b in self._sound_children(top, path, wrapper):
+                        if k not in out:
                             out[k] = b
             cache[(folder, wrapper)] = out
         return cache[(folder, wrapper)]
@@ -1240,19 +1502,54 @@ class GameData:
             idx = self.index()
             res = {}
             for path in sorted((self.game_dir / 'history' / 'states').glob('*.txt')):
+                # Parsed, not searched as text: a commented-out `# resources = { … }` line is not the rule.
+                try:
+                    root = lenient_parse(self._text(path) or '')
+                    state = root.block('state') or root
+                    sid, rb = state.get('id'), state.block('resources')
+                    amounts = {k: float(v) for k, v in rb.scalars().items() if number_or_none(v) is not None} if rb is not None else None
+                except CopilotError as ex:
+                    self._skip(path, f'the file cannot be parsed ({ex.message})')
+                    continue
                 m = re.match(r'(\d+)', path.name)
-                text = self._text(path) or ''
-                r = re.search(r'\bresources\s*=\s*\{([^}]*)\}', text)
-                if m and r:
-                    res[int(m.group(1))] = {k: float(v) for k, v in re.findall(r'(\w+)\s*=\s*(-?[\d.]+)', re.sub(r'#[^\n]*', '', r.group(1)))}
+                if not isinstance(sid, int) or isinstance(sid, bool):
+                    sid = int(m.group(1)) if m else None
+                if sid is not None and amounts is not None:
+                    res[sid] = amounts
+            absent = []
             self._state_value_rules = dict(
-                base=self.define_number('NCountry.STATE_VALUE_BASE', 10.0),
-                per_slot=self.define_number('NCountry.STATE_VALUE_BUILDING_SLOTS_MULT', 4.0),
-                manpower_factor=self.define_number('NCountry.STATE_VALUE_MANPOWER_FACTOR', 0.1),
+                base=self._define_or(absent, 'NCountry.STATE_VALUE_BASE', 10.0),
+                per_slot=self._define_or(absent, 'NCountry.STATE_VALUE_BUILDING_SLOTS_MULT', 4.0),
+                manpower_factor=self._define_or(absent, 'NCountry.STATE_VALUE_MANPOWER_FACTOR', 0.1),
                 building_value={k: number_or_none(r['block'].get('value')) or 0 for k, r in idx['building'].items()},
                 category_slots={k: number_or_none(r['block'].get('local_building_slots')) for k, r in idx['state_category'].items()},
-                resources=res)
+                resources=res,
+                # Engine constants the installed defines do not hold: the numbers above are then built-in defaults.
+                defaults_used=absent)
         return self._state_value_rules
+
+    def _define_or(self, absent, name, default):
+        """define_number(name), or `default` with the name recorded in `absent`, so an answer built on a
+        built-in number can say so instead of citing the installed defines."""
+        value = self.define_number(name)
+        if value is None:
+            absent.append(name)
+            return default
+        return value
+
+    def peace_bid_factors(self):
+        """The conference's own cost factors (NDiplomacy.PEACE_COST_FACTOR_*): uncontested_min / _step / _max for
+        a state another winner demanded in an earlier turn, contested for each earlier contest. defaults_used
+        names the constants the installed defines do not hold (the built-in number is used for those)."""
+        if getattr(self, '_peace_bid_factors', None) is None:
+            absent = []
+            self._peace_bid_factors = dict(
+                uncontested_min=self._define_or(absent, 'NDiplomacy.PEACE_COST_FACTOR_UNCONTESTED_BID_MIN', 1.15),
+                uncontested_step=self._define_or(absent, 'NDiplomacy.PEACE_COST_FACTOR_UNCONTESTED_BID_STEP', 0.15),
+                uncontested_max=self._define_or(absent, 'NDiplomacy.PEACE_COST_FACTOR_UNCONTESTED_BID_MAX', 1.6),
+                contested=self._define_or(absent, 'NDiplomacy.PEACE_COST_FACTOR_CONTESTED_BID', 1.2),
+                defaults_used=absent)
+        return self._peace_bid_factors
 
     def peace_cost_modifiers(self):
         """Every scripted peace cost modifier (common/peace_conference/cost_modifiers): key, category,
@@ -1268,13 +1565,18 @@ class GameData:
                 except CopilotError as ex:
                     self._skip(path, f'the file cannot be parsed ({ex.message})')
                     continue
+                # Script constants of the file (`@big = 4`), for `cost_multiplier = @big`.
+                constants = {k: v for k, v in root.scalars().items() if k.startswith('@')}
                 for wrapper in root.blocks('peace_action_modifiers'):
-                    items += [(k, b, path) for k, b in wrapper.children() if isinstance(b, Block)]
-            for key, b, path in items:
+                    items += [(k, b, path, constants) for k, b in self._sound_children(wrapper, path, 'peace_action_modifiers')]
+            for key, b, path, constants in items:
                 t = b.get('peace_action_type')
                 types = {t} if isinstance(t, str) else {x for x in (b.block('peace_action_type').bare() if b.block('peace_action_type') is not None else []) if isinstance(x, str)}
-                mult = number_or_none(b.get('cost_multiplier'))
+                mult = b.get('cost_multiplier')
+                mult = number_or_none(constants.get(mult, mult) if isinstance(mult, str) else mult)
                 if mult is None:
+                    # Not applied, and said so: a price that silently lacks a modifier reads as exact.
+                    self._skip(path, 'cost_multiplier is not a number this tool can read: the modifier is not applied to peace prices', key)
                     continue
                 out.append(dict(key=key, category=b.get('category') or 'other', types=types, enable=b.block('enable'), multiplier=mult,
                                 faction_modifier=b.get('faction_modifier') == 'yes', file=str(path.relative_to(self.game_dir))))
@@ -1363,11 +1665,12 @@ class GameData:
             out = {}
             for path in sorted((self.game_dir / 'common' / 'autonomous_states').glob('*.txt')):
                 try:
-                    root = lenient_parse(_read(path) or '')
-                except CopilotError:
+                    root = lenient_parse(self._text(path) or '')
+                except CopilotError as ex:
+                    self._skip(path, f'the file cannot be parsed ({ex.message})')
                     continue
-                for b in root.blocks('autonomy_state'):
-                    if isinstance(b.get('id'), str):
+                for k, b in self._sound_children(root, path):
+                    if k == 'autonomy_state' and isinstance(b.get('id'), str):
                         out[b.get('id')] = dict(min_freedom_level=b.get('min_freedom_level'), is_puppet=b.get('is_puppet') == 'yes')
             self._autonomy = out
         return self._autonomy
@@ -1449,9 +1752,8 @@ class GameData:
         return out
 
     def dlcs(self):
-        """Installed DLC names (dlc/*/*.dlc and integrated_dlc/*/*.dlc); installed is taken
-        as owned/enabled. None when no descriptor could be read: the DLC set is then
-        unknown, never "no DLC"."""
+        """Names found in local DLC descriptors, or None when none could be read.
+        The save separately records the expansions enabled for a campaign."""
         if getattr(self, '_dlcs', UNSET) is UNSET:
             names = set()
             for folder in DLC_DIRS:
@@ -1520,52 +1822,88 @@ class GameData:
     EVENT_KEYS = ('country_event', 'news_event', 'state_event', 'unit_leader_event', 'operative_leader_event')
     SCOPE_FLOW = {'if', 'else_if', 'else', 'limit', 'hidden_effect', 'effect_tooltip', 'random', 'random_list', 'and', 'or', 'not',
                   'option', 'immediate', 'completion_reward', 'complete_effect', 'remove_effect', 'select_effect', 'effect',
-                  'on_add', 'on_remove', 'trigger', 'ai_chance', 'mean_time_to_happen'}
+                  'on_add', 'on_remove', 'trigger', 'ai_chance', 'mean_time_to_happen',
+                  'timeout_effect', 'cancel_effect', 'bypass_effect', 'on_research_complete'}
+    # Kinds whose definitions can send an event (an idea's on_add, a technology's on_research_complete,
+    # an on_action's effect or random_events list …).
+    EVENT_SENDER_KINDS = ('event', 'focus', 'decision', 'scripted_effect', 'game_definition', 'idea', 'technology',
+                          'character', 'special_project')
+    # What a block that changes the scope is keyed by: a country tag or a TAG_ token, a state id, ROOT /
+    # FROM / PREV / THIS and their chains, the every_ / random_ / all_ / any_ loops, the few named scopes
+    # and prefix:name references (event_target:x, var:x). Any other block around an event call is a
+    # container of effects (timeout_effect, on_research_complete, an advisor role …) and keeps the scope.
+    SCOPE_KEY = re.compile(r'(?:[A-Z][A-Z0-9]{2}(?:_\w+)?|\d+|(?i:ROOT|FROM|PREV|THIS)(?:\.\w+)*|(?:every|random|all|any)_\w+'
+                           r'|owner|controller|capital_scope|overlord|faction_leader|[\w.]+:.+)\Z')
+    ROOT_SCOPE = 'ROOT (the country running it)'
+    SENDERS_SEARCHED = ('events, focuses, decisions, ideas, technologies, characters, special projects, scripted effects and '
+                        'the other indexed common/ folders (on_actions among them)')
 
-    def event_senders(self):
-        """{event id: [where it is sent from]}: every event option, focus, decision, scripted effect and other
-        common/ file that sends it, with the option and the scope it is sent to (FROM = back to the sender of
-        the event the option belongs to; ROOT = the country itself; every_country, a tag …). Built on first use."""
-        if getattr(self, '_senders', None) is not None:
-            return self._senders
-        out = {}
-        forward = {}
-        idx = self.index()
+    def _event_calls(self, block):
+        """Every event a definition sends, in script order: [dict(event, sent_to[, option][, delay][, conditional])].
+        sent_to is the scope the call stands in: FROM = back to the sender of the event the option belongs to,
+        ROOT = the country itself, every_country, a tag … A block that only groups effects (an effect block,
+        if / else, a random_list weight) keeps the scope around it; SCOPE_KEY says what a scope looks like."""
+        out = []
 
-        def walk(block, kind, key, option, scope, cond=False):
+        def add(eid, option, scope, cond, delay):
+            sent = dict(event=str(eid), sent_to=scope or self.ROOT_SCOPE, **({'option': option} if option else {}),
+                        **({'delay': delay} if delay else {}), **({'conditional': True} if cond else {}))
+            if sent not in out:
+                out.append(sent)
+
+        def walk(block, option, scope, cond, weights, level):
             for e in block.entries():
                 k = e.key or ''
                 if k in self.EVENT_KEYS:
                     eid = e.value.get('id') if isinstance(e.value, Block) else e.value
                     if isinstance(eid, (str, int)):
-                        row = dict(kind=kind, key=key, sent_to=scope or 'ROOT (the country running it)')
-                        if option:
-                            row['option'] = option
-                        if cond:
-                            row['conditional'] = True
-                        delay = _delay(e.value) if isinstance(e.value, Block) else None
-                        if delay:
-                            row['delay'] = delay
-                        rows = out.setdefault(str(eid), [])
-                        if row not in rows:
-                            rows.append(row)
-                        sent = dict(event=str(eid), sent_to=row['sent_to'], **({'option': option} if option else {}), **({'delay': delay} if delay else {}), **({'conditional': True} if cond else {}))
-                        fw = forward.setdefault((kind, key), [])
-                        if sent not in fw:
-                            fw.append(sent)
-                elif isinstance(e.value, Block):
+                        add(eid, option, scope, cond, _delay(e.value) if isinstance(e.value, Block) else None)
+                elif isinstance(e.value, Block) and level < self.MAX_NESTING:
                     kl = k.lower()
+                    if kl == 'random_events':
+                        # The on_action form `random_events = { 100 = some.event 50 = 0 }`: weight = event id,
+                        # 0 = nothing happens. One of them fires, so each is conditional.
+                        for r in e.value.entries():
+                            if r.key is not None and isinstance(r.value, (str, int)) and r.value != 0:
+                                add(r.value, option, scope, True, None)
+                        continue
                     nxt_option = (e.value.get('name') if isinstance(e.value.get('name'), str) else option) if kl == 'option' else option
+                    # The weights of a random_list and every block that only groups effects keep the scope;
+                    # the event is sent to another scope only where the key is one.
+                    same = weights or kl in self.SCOPE_FLOW or not self.SCOPE_KEY.match(k)
                     # Inside if / else_if / else / random_list the event is sent only when that branch applies.
-                    walk(e.value, kind, key, nxt_option, scope if (kl in self.SCOPE_FLOW or not k) else k,
-                         cond or kl in ('if', 'else_if', 'else', 'random_list', 'random'))
-        for kind in ('event', 'focus', 'decision', 'scripted_effect', 'game_definition'):
+                    walk(e.value, nxt_option, scope if same else k, cond or kl in ('if', 'else_if', 'else', 'random_list', 'random'),
+                         kl == 'random_list', level + 1)
+        walk(block, None, None, False, False, 0)
+        return out
+
+    def event_senders(self):
+        """{event id: [where it is sent from]}: every event option, focus, decision, idea, technology, character,
+        special project, scripted effect and other indexed common/ file that sends it, with the option and the scope
+        it is sent to (FROM = back to the sender of the event the option belongs to; ROOT = the country itself;
+        every_country, a tag …). Built on first use, for the lookup of an event."""
+        if getattr(self, '_senders', None) is not None:
+            return self._senders
+        out = {}
+        idx = self.index()
+        for kind in self.EVENT_SENDER_KINDS:
             for key, rec in idx[kind].items():
                 b = rec.get('block')
-                if isinstance(b, Block) and '_event' in b.raw(10 ** 9):
-                    walk(b, kind, key, None, None)
+                if not isinstance(b, Block) or b.text.find('_event', b.start, b.end) < 0:
+                    continue
+                try:
+                    # A copy is walked and dropped: a Block keeps what it parsed, and walking the indexed
+                    # blocks themselves left the whole game script in memory as parse trees.
+                    calls = self._event_calls(Block(b.text, b.start, b.end))
+                except CopilotError:
+                    continue
+                for sent in calls:
+                    row = dict(kind=kind, key=key, sent_to=sent['sent_to'])
+                    row.update({x: sent[x] for x in ('option', 'conditional', 'delay') if x in sent})
+                    rows = out.setdefault(sent['event'], [])
+                    if row not in rows:
+                        rows.append(row)
         self._senders = out
-        self._sends = forward
         return out
 
     def event_label(self, eid):
@@ -1575,35 +1913,85 @@ class GameData:
         return self.display_name('event', eid, rec) or eid
 
     def event_sends(self, kind, key):
-        """The events a definition sends (forward), with option, scope and delay."""
-        self.event_senders()
-        return self._sends.get((kind, key), [])
+        """The events a definition sends (forward), with option, scope and delay. Only this definition is
+        read: the answer for one decision does not depend on the size of the game."""
+        rec = self.index().get(kind, {}).get(key)
+        b = rec.get('block') if rec else None
+        if not isinstance(b, Block) or b.text.find('_event', b.start, b.end) < 0:
+            return []
+        try:
+            return self._event_calls(b)
+        except CopilotError:
+            return []
 
-    def readable(self, row, text):
+    def _event_texts(self, key, block):
+        """(description texts, options) of an event, read from its own fields the way its title is:
+        `desc = KEY` or every `desc = { text = KEY … }` (the game picks one by trigger), else the key
+        spelled <id>.desc or <id>_desc; options = [dict(key, text)] for each option whose `name` has a text."""
+        keys, options = [], []
+        for e in block.entries():
+            if e.key == 'desc':
+                ref = e.value.get('text') if isinstance(e.value, Block) else e.value
+                if isinstance(ref, str):
+                    keys.append(ref)
+            elif e.key == 'option' and isinstance(e.value, Block):
+                ref = e.value.get('name')
+                if ref is None and e.value.block('name') is not None:
+                    ref = e.value.block('name').get('text')
+                if isinstance(ref, str) and self.name(ref) and not any(o['key'] == ref for o in options):
+                    options.append(dict(key=ref, text=self.name(ref)))
+        texts = list(dict.fromkeys(t for t in map(self.name, keys) if t))
+        if not texts:
+            texts = [t for t in (self.name(key + '.desc'), self.name(key + '_desc')) if t][:1]
+        return texts, options
+
+    @staticmethod
+    def _state_scope_keys(block, limit=64):
+        """Numbers used as a scope (`64 = { … }`) anywhere in a definition, as text. The keys right under
+        random_list are weights (50 = a 50 in N chance), not states, and are left out."""
+        out = []
+
+        def walk(b, weights, level):
+            for e in b.entries():
+                if isinstance(e.value, Block) and e.key not in PRUNE_DEEP:
+                    k = e.key or ''
+                    if not weights and k.isascii() and k.isdigit() and len(k) <= 4 and k not in out:
+                        out.append(k)
+                    if level < limit:
+                        walk(e.value, k == 'random_list', level + 1)
+        walk(block, False, 0)
+        return out
+
+    def readable(self, row, text, block=None):
         """Names for what a definition only numbers or leaves to the game: state ids (capital = 357 ->
-        New England), custom tooltips, and [placeholders] that the game fills in while it runs."""
+        New England), custom tooltips, and [placeholders] that the game fills in while it runs.
+        `block` is the definition `text` was rendered from: with it, numbers used as a scope are read
+        from the script itself, so a random_list weight is not taken for a state."""
         loc = self.localisation()
         ids = re.findall(r'(?<![\w.])(?:capital|state|owns_state|controls_state|has_full_control_of_state|set_capital|transfer_state|add_state_core|remove_state_core|state_target)\s*=\s*(\d+)', text)
         for lst in re.findall(r'(?<![\w.])(?:states|targets|state_list)\s*=\s*\{([\d\s]+)\}', text):
             ids += lst.split()
-        ids += re.findall(r'(?:^|[\s{])(\d{1,4})\s*=\s*\{', text)
+        try:
+            ids += self._state_scope_keys(block) if isinstance(block, Block) else re.findall(r'(?:^|[\s{])(\d{1,4})\s*=\s*\{', text)
+        except CopilotError:
+            pass
         names = {}
         for sid in dict.fromkeys(ids):
             name = clean(loc.get(f'STATE_{sid}'))
-            if name and len(names) < 20:
+            if name:
                 names[str(sid)] = name
         if names:
-            row['state_names'] = names
+            _capped(row, 'state_names', names, 20)
         tooltips = {}
         for tk in dict.fromkeys(re.findall(r'(?<![\w.])(?:custom_modifier_tooltip|custom_effect_tooltip|custom_trigger_tooltip|tooltip)\s*=\s*([A-Za-z0-9_.\-]+)', text)):
             tt = self.name(tk)
-            if tt and len(tooltips) < 12:
+            if tt:
                 tooltips[tk] = tt
         if tooltips:
-            row['custom_tooltips'] = tooltips
+            _capped(row, 'custom_tooltips', tooltips, 12)
         holders = sorted({m for m in re.findall(r'\[[A-Za-z_.][^\[\]]{0,60}\]', ' '.join(str(row.get(k) or '') for k in ('name', 'description')))})
         if holders:
-            row['placeholders'] = holders[:8]
+            _capped(row, 'placeholders', holders, 8)
             row['placeholders_note'] = 'Filled in by the game while it runs (a state, a leader, a country); not text to quote.'
 
     @staticmethod
@@ -1621,17 +2009,28 @@ class GameData:
         return True
 
     def _plain(self, kind, key, rec):
-        # Lower-case definition text with whitespace collapsed and none around = < > (cached), for text search.
-        cache = self.__dict__.setdefault('_plain_cache', {})
-        got = cache.get((kind, key))
-        if got is None:
-            if isinstance(rec.get('block'), Block):
-                # Comments are not rules: commented-out code (BRA_execute_the_cohen_plan) must not match.
-                raw = re.sub(r'#[^\n]*', '', rec['block'].raw(10 ** 9))
-            else:
-                raw = rec.get('text', '')
-            got = cache[(kind, key)] = (_squash(raw), raw)
-        return got
+        # (lower-case definition text with whitespace collapsed and none around = < >, the comment-free
+        # text it was made from), for text search. Made on request and not kept: a copy of both for every
+        # definition held about twice the game script in memory for as long as the server ran.
+        if isinstance(rec.get('block'), Block):
+            # Comments are not rules: commented-out code (BRA_execute_the_cohen_plan) must not match.
+            raw = re.sub(r'#[^\n]*', '', rec['block'].raw(10 ** 9))
+        else:
+            raw = rec.get('text', '')
+        return _squash(raw), raw
+
+    def _skipped_near(self, parts, category='', file=''):
+        """The skipped definitions a lookup is about: their key holds one of the query parts, or their
+        file matches the category / file filter. As a report like skipped_report(), or None."""
+        filters = [f.strip().lower() for f in (category, file) if f and f.strip()]
+        lows = [p.lower() for p in parts if p not in ('*', 'all')]
+        near = [row for row in self.skipped
+                if (row.get('key') and any(p in row['key'].lower() or p.replace(' ', '_') in row['key'].lower() for p in lows))
+                or (filters and any(f in row['file'].lower().replace('\\', '/') for f in filters))]
+        if not near:
+            return None
+        return dict(count=len(near), items=near[:5],
+                    note='These definitions or files match the query but could not be read, so they are missing from this answer.')
 
     def search_text(self, kind, query, limit=10, category='', file=''):
         """Definitions whose text contains the query ("ruling_party = fascism", "MTG_work_with_the_bund",
@@ -1641,27 +2040,40 @@ class GameData:
             self.wiki()
         kinds = tuple(k for k in KINDS if k not in ON_REQUEST_KINDS) if kind == 'any' else (kind,)
         q = _squash(query.strip())
+        # The longest unbroken piece of the query has to stand in a definition for the query to match it.
+        # That is tested on the file's own text, so only the few candidates are copied and normalised.
+        needle = max(re.split(r'[\s=<>]+', q), key=len, default='')
+        lowered = (None, None)  # (a file's text, its lower-case form); the definitions of one file follow each other
         found = []
         for k in kinds:
             for key, rec in idx[k].items():
                 if not self._rec_matches(rec, category, file):
                     continue
-                plain, raw = self._plain(k, key, rec)
-                n = plain.count(q)
+                b = rec.get('block')
+                candidate = True
+                if needle and isinstance(b, Block):
+                    if lowered[0] is not b.text:
+                        low = b.text.lower()
+                        # A character whose lower-case form is longer would shift every position after it.
+                        lowered = (b.text, low if len(low) == len(b.text) else None)
+                    if lowered[1] is not None:
+                        candidate = lowered[1].find(needle, b.start, b.end) >= 0
+                n = self._plain(k, key, rec)[0].count(q) if candidate else 0
                 if not n and q in _squash(key.lower()):
                     # The definition's own name (an on_action such as on_send_volunteers is not in its text).
                     n = 1
                 if n:
-                    found.append((k in SECONDARY_KINDS, k, key, rec, n, raw))
+                    found.append((k in SECONDARY_KINDS, k, key, rec, n))
         found.sort(key=lambda x: (x[0], x[1], x[2]))
         items = []
-        for _, k, key, rec, n, raw in found[:limit]:
+        for _, k, key, rec, n in found[:limit]:
             name = rec.get('title') if k in ('documentation', 'wiki') else (self.event_label(key) if k == 'event' else self.display_name(k, key, rec))
             row = dict(kind=k, key=key, name=name or key, matches=n)
             for x in ('category', 'tree', 'folder'):
                 if rec.get(x) is not None:
                     row[x] = rec[x]
             # The place in the original text: find the first word of the query, show the lines around it.
+            raw = self._plain(k, key, rec)[1]
             m = re.search(_text_pattern(query), raw, re.I)
             if m:
                 # The line before the match (its context, e.g. limit = {), the match, and what follows.
@@ -1671,8 +2083,13 @@ class GameData:
                 put(row, 'where', snippet, 300)
             row['file'] = rec.get('file')
             items.append(row)
-        return dict(query=query.strip(), kind=kind, match='text', total=len(found), truncated=len(found) > limit, items=items,
-                    detail='definitions whose text contains the query (spaces around = < > and case are ignored); look one up by key for the whole definition')
+        out = dict(query=query.strip(), kind=kind, match='text', total=len(found), truncated=len(found) > limit, items=items,
+                   detail='definitions whose text contains the query (spaces around = < > and case are ignored); look one up by key for the whole definition')
+        skipped = self.skipped_report()
+        if skipped:
+            # With or without a hit: what could not be read was not searched, so "nothing else matches" is not known.
+            out['skipped_game_files'] = dict(skipped, note='These game files or definitions could not be read: their text was not searched.')
+        return out
 
     def wiki(self):
         """The wiki copy in the game folder (wiki/*.html): article pages only, as plain text. Loaded on
@@ -1687,78 +2104,107 @@ class GameData:
                 m = re.search(r'<title>([^<]*)</title>', raw)
                 title = htmllib.unescape(m.group(1)).replace(' - Hearts of Iron 4 Wiki', '').strip() if m else path.stem
                 start = raw.find('mw-content-text')
-                body = re.sub(r'<script.*?</script>|<style.*?</style>', ' ', raw[start if start >= 0 else 0:], flags=re.S)
-                text = re.sub(r'\s+', ' ', htmllib.unescape(re.sub(r'<[^>]+>', ' ', body))).strip()
+                body = _without_elements(raw[start if start >= 0 else 0:], ('script', 'style'))
+                # `[^<>]`: a page of stray `<` is given up on at once instead of being rescanned from every one.
+                text = re.sub(r'\s+', ' ', htmllib.unescape(re.sub(r'<[^<>]+>', ' ', body))).strip()
                 text = re.sub(r'^mw-content-text"[^>]*>\s*', '', text)
                 idx['wiki'][path.stem] = dict(title=title, text=text, file=str(path.relative_to(self.game_dir)))
         return idx['wiki']
+
+    def _sub_technology_of(self, key):
+        """The technologies that list `key` in their sub_technologies = { }."""
+        if getattr(self, '_sub_techs', None) is None:
+            out = {}
+            for parent, rec in self.index()['technology'].items():
+                for sub in rec['block'].blocks('sub_technologies'):
+                    for x in sub.bare():
+                        if isinstance(x, str) and parent not in out.setdefault(x, []):
+                            out[x].append(parent)
+            self._sub_techs = out
+        return self._sub_techs.get(key, [])
 
     def lookup(self, kind, query, limit=10, max_chars=3000, offset=0, category='', file=''):
         idx = self.index()
         if kind == 'wiki':
             self.wiki()
-        # Engine constants are numerous and terse: searched on request, or when nothing else matches.
+        # Engine constants are numerous and terse: searched on request, or for a key nothing else matches.
         kinds = tuple(k for k in KINDS if k not in ON_REQUEST_KINDS) if kind == 'any' else (kind,)
         secondary = set(SECONDARY_KINDS) if kind == 'any' else set()
         q = query.strip()
-        parts = [p.strip() for p in q.split(',') if p.strip()] if ',' in q else [q]
+        parts = list(dict.fromkeys(p.strip() for p in q.split(',') if p.strip())) if ',' in q else [q]
         wildcard = len(parts) == 1 and parts[0].lower() in ('*', 'all') and bool(category or file)
+        lows = [p.lower() for p in parts]
+        unders = [p.replace(' ', '_') for p in lows]
 
-        def search(kinds):
-            # Each definition once, however many ways it matches.
+        def search(kinds, wanted):
+            # Each definition once, however many ways it matches: (rank per matching part, kind, key, record).
             found = []
             for k in kinds:
                 for key, rec in idx[k].items():
                     if not self._rec_matches(rec, category, file):
                         continue
                     if wildcard:
-                        found.append((3, k, key, rec))
+                        found.append(({0: 3}, k, key, rec))
                         continue
-                    best = None
-                    for p in parts:
-                        pl = p.lower()
-                        pk = pl.replace(' ', '_')
-                        rank = self._match(k, key, rec, p, pl, pk, texts=True)
-                        if rank is not None and (best is None or rank < best):
-                            best = rank
-                    if best is not None:
-                        found.append((best, k, key, rec))
+                    ranks = {}
+                    for i in wanted:
+                        rank = self._match(k, key, rec, parts[i], lows[i], unders[i], texts=True)
+                        if rank is not None:
+                            ranks[i] = rank
+                    if ranks:
+                        found.append((ranks, k, key, rec))
             return found
 
-        found = search(kinds)
-        if kind == 'any' and not found and not (category or file):
-            found = search(('define',))
+        found = search(kinds, range(len(parts)))
+        matched = {i for ranks, _, _, _ in found for i in ranks}
+        constants_searched = False
+        if kind == 'any' and not wildcard and not (category or file) and len(matched) < len(parts):
+            constants_searched = True
+            found += search(('define',), [i for i in range(len(parts)) if i not in matched])
+            matched = {i for ranks, _, _, _ in found for i in ranks}
+        # Keys of a batch that matched nothing, so a mistyped key does not vanish among the hits of the others.
+        missing = [] if wildcard else [p for i, p in enumerate(parts) if i not in matched]
+        # A part that is a definition's own key is not read as loose words as well ("SPR_filler_00" would
+        # match every key with "spr" and "filler" in it and make a complete answer look cut).
+        keyed = {i for ranks, _, _, _ in found for i, rank in ranks.items() if rank < 2}
+        ranked = []
+        for ranks, k, key, rec in found:
+            best = min((rank for i, rank in ranks.items() if rank < 4 or i not in keyed), default=None)
+            if best is not None:
+                ranked.append((best, k, key, rec))
         # Exact matches first (key, key in another case, exact name), then fragments by kind and key.
-        exact = sorted((x for x in found if x[0] < 3), key=lambda x: x[0])
-        hits = exact + sorted((x for x in found if x[0] == 3), key=lambda x: (x[1] in secondary, x[1], x[2]))
+        exact = sorted((x for x in ranked if x[0] < 3), key=lambda x: x[0])
+        hits = exact + sorted((x for x in ranked if x[0] == 3), key=lambda x: (x[1] in secondary, x[1], x[2]))
         # Then definitions that contain every word of a multi-word query ("fuel base", "port fuel").
-        hits += sorted((x for x in found if x[0] == 4), key=lambda x: (x[1] in secondary, x[1], x[2]))
+        hits += sorted((x for x in ranked if x[0] == 4), key=lambda x: (x[1] in secondary, x[1], x[2]))
         defines_only = bool(hits) and all(k == 'define' for _, k, _, _ in hits)
-        few = 12 if defines_only else (max(3, min(len(parts), limit, 12)) if len(parts) > 1 else 3)
-        # An exact match always gets its definition: it cannot be narrowed any further.
+        # How many hits still get their full text. `limit` plays no part: it cuts rows, never the detail of a row.
+        few = 12 if defines_only else (max(3, min(len(parts), 12)) if len(parts) > 1 else 3)
         all_detailed = len(hits) <= few
-        exact_detailed = 0 < len(exact) <= few
+        # A definition found by its own key always gets its definition: it cannot be narrowed any further.
+        # Definitions that only carry the same display name get theirs while they are few.
+        namesakes = sum(1 for x in exact if x[0] == 2)
+        names_detailed = 0 < namesakes <= few
         # Helpers, other common/ files and documentation never take a full definition away from the
         # definitions a player sees: those count alone against `few`.
         primary_hits = [x for x in hits if x[1] not in secondary]
         primary_detailed = bool(secondary) and 0 < len(primary_hits) <= few
         items = []
-        for i, (_, k, key, rec) in enumerate(hits[:limit]):
-            detailed = all_detailed or (exact_detailed and i < len(exact)) or (primary_detailed and k not in secondary)
+        detailed_rows = 0
+        offset_used = False
+        for rank, k, key, rec in hits[:limit]:
+            detailed = all_detailed or rank < 2 or (names_detailed and rank == 2) or (primary_detailed and k not in secondary)
+            detailed_rows += bool(detailed)
             if k in ('documentation', 'wiki'):
                 # Text, not a definition: the game's documentation entry or an old wiki page.
                 row = dict(kind=k, key=key, name=rec.get('title') or key)
                 if rec.get('doc'):
                     row['doc'] = rec['doc']
                 if rec.get('scopes'):
-                    row['scopes'] = rec['scopes'][:6]
+                    _capped(row, 'scopes', rec['scopes'], 6)
                 if detailed:
-                    text = rec.get('text', '')
-                    part = text[offset:] if offset else text
-                    put(row, 'text', part, max_chars)
-                    if len(part) > max_chars:
-                        row['text_next_offset'] = offset + max_chars
-                        row['text_chars'] = len(text)
+                    _page(row, 'text', rec.get('text', ''), offset, max_chars)
+                    offset_used = True
                     row['file'] = rec['file']
                 if k == 'wiki':
                     row['warning'] = WIKI_WARNING
@@ -1772,14 +2218,23 @@ class GameData:
             row.update({x: rec[x] for x in ('category', 'tree', 'trees', 'folder', 'track', 'roles', 'event_type', 'specialization', 'parents') if rec.get(x) is not None})
             if k == 'technology' and isinstance(rec.get('block'), Block):
                 b = rec['block']
-                enabled = self.equipment_costs([v for e in b.blocks('enable_equipments') for v in e.bare()])
+                wanted = [v for e in b.blocks('enable_equipments') for v in e.bare()]
+                # equipment_costs answers for at most 12 keys a call; asked in steps, so the row can say how many there are.
+                enabled = [r for i in range(0, len(wanted), 12) for r in self.equipment_costs(wanted[i:i + 12])]
                 if enabled:
-                    row['enables_equipment'] = enabled
+                    _capped(row, 'enables_equipment', enabled, 12)
                 for x in ('start_year', 'research_cost'):
                     if isinstance(b.get(x), (int, float)) and not isinstance(b.get(x), bool):
                         row[x] = b.get(x)
                 if rec.get('leads_from'):
                     row['prerequisite_techs'] = rec['leads_from']
+                    if len(rec['leads_from']) > 1:
+                        # Path parents and dependencies are one list in the index; the files do not say more.
+                        row['prerequisite_techs_note'] = ('Every technology that leads to it or that it lists as a dependency. Whether all of '
+                                                          'them or only one must be researched is not read from the files: check the research screen.')
+                elif self._sub_technology_of(key):
+                    row['prerequisite_techs_note'] = ('No technology leads to it and it lists no dependency, but it is a sub-technology of '
+                                                      + ', '.join(self._sub_technology_of(key)[:4]) + ': whether that one must be researched first is not read from the files.')
                 else:
                     row['prerequisite_techs_note'] = 'No technology leads to it: nothing has to be researched before it (it is the first in its branch).'
                 if b.block('folder') is None:
@@ -1806,7 +2261,9 @@ class GameData:
                             row['leads_to_total'] = len(nxt)
             if detailed and k == 'define':
                 row.pop('name', None)
-                put(row, 'definition', rec['text'], DEFINE_CHARS)
+                # A long list of constants continues like any definition, a page of DEFINE_CHARS at a time.
+                _page(row, 'definition', rec['text'], offset, min(DEFINE_CHARS, max_chars))
+                offset_used = True
                 row['file'] = rec['file']
             elif k == 'event' and detailed:
                 if rec['block'].get('hidden') == 'yes':
@@ -1816,36 +2273,43 @@ class GameData:
                         row['name'] = 'hidden event (not shown to the player)'
                 sends = self.event_sends('event', key)
                 if sends:
-                    row['sends'] = [dict(s, name=self.event_label(s['event'])) for s in sends[:8]]
+                    _capped(row, 'sends', [dict(s, name=self.event_label(s['event'])) for s in sends], 8)
                 senders = self.event_senders().get(key, [])
                 if senders:
-                    row['sent_by'] = senders[:6]
+                    # The option's text next to its key, where it has one.
+                    row['sent_by'] = [dict(s, **({'option_text': self.name(s['option'])} if s.get('option') and self.name(s['option']) else {}))
+                                      for s in senders[:6]]
                     if len(senders) > 6:
                         row['sent_by_total'] = len(senders)
+                else:
+                    # Empty is "not found where this tool looks", not "nothing sends it".
+                    row['sent_by_note'] = ('No sender found in ' + self.SENDERS_SEARCHED + '. History files and what the game '
+                                           'fires from its own code were not searched, so other senders may exist.')
                 if rec['block'].get('is_triggered_only') != 'yes' and rec['block'].block('trigger') is not None:
                     # Not only sent: the game checks its trigger itself and fires it (mean_time_to_happen = how long on average).
                     mtth = rec['block'].block('mean_time_to_happen')
                     row['fires_by_itself'] = ('the game fires it when its trigger holds' +
                                               (f', after {mtth.get("days") or mtth.get("months")} {"days" if mtth.get("days") else "months"} on average' if mtth is not None and (mtth.get('days') or mtth.get('months')) else ''))
                 row['scopes_note'] = EVENT_SCOPES
-                desc = self.name(key + '.desc') or self.name(key + '_desc')
-                if desc:
-                    put(row, 'description', desc, 600)
+                descs, options = self._event_texts(key, rec['block'])
+                if descs:
+                    put(row, 'description', descs[0], 600)
+                    if len(descs) > 1:
+                        row['description_note'] = f'One of {len(descs)} texts: the game picks by the trigger of each desc in the definition.'
+                if options:
+                    _capped(row, 'options', options, 8)
                 full = render(rec['block'], definition=True)
-                part = full[offset:] if offset else full
-                put(row, 'definition', part, max_chars)
-                if len(part) > max_chars:
-                    row['definition_next_offset'] = offset + max_chars
-                    row['definition_chars'] = len(full)
+                _page(row, 'definition', full, offset, max_chars)
+                offset_used = True
                 row['file'] = rec['file']
-                self.readable(row, full)
+                self.readable(row, full, rec['block'])
                 if 'effect_tooltip' in full:
                     row['effect_tooltip_note'] = EFFECT_TOOLTIP_NOTE
             elif detailed and k == 'adjacency_rule':
                 row.update(self.adjacency_detail(rec))
                 row['file'] = rec['file']
             elif detailed and k in DOCTRINE_KINDS:
-                row.update(self.doctrine_detail(k, key, rec, whole=exact_detailed and i < len(exact)))
+                row.update(self.doctrine_detail(k, key, rec, whole=rank < 2 or (names_detailed and rank == 2)))
                 row['file'] = rec['file']
             elif detailed:
                 desc = (self.name(rec['desc_key']) if rec.get('desc_key') else None) or self.name(key + '_desc')
@@ -1868,42 +2332,109 @@ class GameData:
                     # Power Cost)"): a separate list next to the definition is easy to overlook.
                     full = re.sub(r'(?<![\w.])([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)([^\s{}]+)',
                                   lambda m: m.group(0) + (f' ({labels[m.group(1)]})' if m.group(1) in labels else ''), full)
-                self.readable(row, full)
+                self.readable(row, full, rec['block'])
                 if 'effect_tooltip' in full:
                     row['effect_tooltip_note'] = EFFECT_TOOLTIP_NOTE
                 if k in ('focus', 'decision', 'scripted_effect'):
                     sends = self.event_sends(k, key)
                     if sends:
-                        row['sends_events'] = [dict(s, name=self.event_label(s['event'])) for s in sends[:8]]
-                part = full[offset:] if offset else full
-                put(row, 'definition', part, max_chars)
-                if len(part) > max_chars:
-                    # Long definitions continue on request instead of being lost.
-                    row['definition_next_offset'] = offset + max_chars
-                    row['definition_chars'] = len(full)
-                if offset:
-                    row['definition_offset'] = offset
+                        _capped(row, 'sends_events', [dict(s, name=self.event_label(s['event'])) for s in sends], 8)
+                # Long definitions continue on request instead of being lost.
+                _page(row, 'definition', full, offset, max_chars)
+                offset_used = True
                 row['file'] = rec['file']
             items.append(row)
         narrow = 'narrow the query (≤3 hits, ≤12 for kind=define) for definitions'
         if not hits:
-            detail = 'no match' + (' (engine constants were searched as well)' if kind == 'any' else '')
-        elif all_detailed:
+            detail = 'no match'
+            if constants_searched:
+                detail += ' (engine constants were searched as well)'
+            elif kind == 'any' and (category or file):
+                detail += ' (with a category or file filter the engine constants are left out: ask with kind="define" for those)'
+        elif detailed_rows == len(items):
             detail = 'full definitions'
         elif primary_detailed:
             detail = 'full definitions for the game rules hit; names only for helpers, other common/ files and documentation'
-        elif exact_detailed:
+        elif detailed_rows and namesakes and not names_detailed:
+            detail = (f'full definition for the exact key, names only for the other hits ({namesakes} definitions carry the same name: '
+                      'add kind or category to pick one); ' + narrow)
+        elif detailed_rows:
             detail = 'full definition for the exact match, names only for the other hits; ' + narrow
         else:
             detail = 'names only; ' + narrow
+        keys_cut = sum(1 for x in hits[limit:] if x[0] < 2)
+        if keys_cut:
+            detail += f'; {keys_cut} more of the keys asked for lie beyond limit={limit}: raise limit or ask for them in another call'
         out = dict(query=q, kind=kind, total=len(hits), truncated=len(hits) > limit, detail=detail, items=items)
+        if missing and len(parts) > 1:
+            out['not_found'] = missing
+        if offset and not offset_used:
+            out['offset_note'] = ('offset was not applied: it continues one long definition or text (definition_next_offset, '
+                                  'text_next_offset), and no row of this answer has one.')
         if category:
             out['category_filter'] = category
         if file:
             out['file_filter'] = file
-        if not hits and self.skipped_report():
-            out['skipped_game_files'] = self.skipped_report()
+        skipped = self.skipped_report()
+        if skipped:
+            # No hit, or a key of the batch without one: anything skipped may be what was asked for. With
+            # hits for everything, only what the query itself points at.
+            near = skipped if not hits or missing else self._skipped_near(parts, category, file)
+            if near:
+                out['skipped_game_files'] = near
         return out
+
+
+def _capped(row, field, values, limit):
+    """Set row[field] to the first `limit` of `values` (a list or a dict); a cut is said as <field>_total."""
+    row[field] = dict(list(values.items())[:limit]) if isinstance(values, dict) else list(values[:limit])
+    if len(values) > limit:
+        row[field + '_total'] = len(values)
+    return row
+
+
+def _page(row, field, full, offset, limit):
+    """Set row[field] to the page of `full` that starts at `offset`: at most `limit` characters, cut at a
+    line or token boundary. <field>_next_offset is where this page really ended (the white space at the
+    cut is skipped), so the pages joined give the whole text; <field>_chars is its length. An offset at
+    or past the end gives an empty page that says so, never an empty text that reads as the whole one."""
+    if offset and offset >= len(full):
+        row[field] = ''
+        row[field + '_chars'] = len(full)
+        row[field + '_offset'] = offset
+        row[field + '_offset_note'] = f'offset {offset} is past the end of this text ({len(full)} characters): nothing lies there.'
+        return row
+    text, dropped = cut(full[offset:] if offset else full, limit)
+    row[field] = text
+    nxt = offset + len(text)
+    while nxt < len(full) and full[nxt].isspace():
+        nxt += 1
+    if dropped and nxt < len(full):
+        row[field + '_truncated'] = True
+        row[field + '_next_offset'] = nxt
+    if (dropped and nxt < len(full)) or offset:
+        row[field + '_chars'] = len(full)
+    if offset:
+        row[field + '_offset'] = offset
+    return row
+
+
+def _without_elements(text, tags):
+    """`text` without <tag …>…</tag> for each of `tags`. One pass with str.find: an opener that is never
+    closed is left alone, where a regular expression rescanned the rest of the page for every such opener."""
+    for tag in tags:
+        opener, closer = '<' + tag, '</' + tag + '>'
+        out, pos = [], 0
+        while True:
+            a = text.find(opener, pos)
+            b = text.find(closer, a) if a >= 0 else -1
+            if b < 0:
+                break
+            out += [text[pos:a], ' ']
+            pos = b + len(closer)
+        out.append(text[pos:])
+        text = ''.join(out)
+    return text
 
 
 def _text_pattern(query):
@@ -1950,6 +2481,11 @@ def _atom(v):
     return 'yes' if v is True else str(v)
 
 
+# Deeper than any real script nests. A block below that is named as left out instead of
+# running the renderer out of stack on a malformed or hostile file.
+RENDER_DEPTH = 64
+
+
 def render(block: Block, depth=0, definition=False) -> str:
     """Compact Clausewitz text of a block without AI weights and debug log lines.
     definition=True is for a whole definition (a decision, focus, idea…): its own
@@ -1960,6 +2496,9 @@ def render(block: Block, depth=0, definition=False) -> str:
         if e.key in prune:
             continue
         if isinstance(e.value, Block):
+            if depth >= RENDER_DEPTH:
+                parts.append(('' if e.key is None else f'{e.key} {e.operator} ') + f'{{ (nested deeper than {RENDER_DEPTH} levels: not shown) }}')
+                continue
             inner = render(e.value, depth + 1, definition)
             text = '{ ' + inner + ' }' if inner else '{ }'
         else:

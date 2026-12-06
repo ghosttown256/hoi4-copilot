@@ -1,3 +1,5 @@
+# HOI4 Co-Pilot — Copyright (c) 2026 ghosttown256
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE.
 """Which states touch which, derived read-only from the installed game's map.
 
 The game stores no state adjacency list: provinces are colours in
@@ -24,7 +26,18 @@ STATE_ID = re.compile(r'\bid\s*=\s*(\d+)')
 STATE_PROVINCES = re.compile(r'\bprovinces\s*=\s*\{([^}]*)\}')
 STATE_IMPASSABLE = re.compile(r'\bimpassable\s*=\s*yes\b')
 MAX_BMP_BYTES = 256 * 1024 * 1024
+# In a province map every colour is a province of definition.csv. A file with more border pixels than this in a
+# colour no province has is not that map (a damaged or wrong file); reading on would only cost time.
+MAX_UNKNOWN_BORDER_PIXELS = 1_000_000
 RELOAD = threading.Lock()
+# The maps read last, by game folder, so the server status can show their state without reading a map itself.
+_LATEST: dict[Path, 'MapData'] = {}
+
+
+def _whole(text: str):
+    """The non-negative whole number a CSV field holds, or None."""
+    text = text.strip()
+    return int(text) if text.isascii() and text.isdigit() else None
 
 
 def _bitmap(path: Path):
@@ -42,22 +55,26 @@ def _bitmap(path: Path):
     height = abs(height)
     if bpp != 24 or compression != 0 or width < 2:
         return 'provinces.bmp is not an uncompressed 24-bit bitmap'
+    if height < 1:
+        return 'provinces.bmp has no pixel rows'
     stride = (width * 3 + 3) & ~3
     if offset + stride * height > len(data):
         return 'provinces.bmp is truncated (fewer pixel rows than its header announces)'
     return data, offset, width, height, stride
 
 
-def _colour_pairs(path: Path):
-    """Unordered pairs of distinct pixel colours (raw 3-byte BGR) that share an edge;
-    None when the file is not a usable bitmap (`_bitmap` gives the reason)."""
-    bitmap = _bitmap(path)
-    if isinstance(bitmap, str):
-        return None
+def _province_pairs(bitmap, colours):
+    """(pairs, unknown) from what `_bitmap` returned: the unordered pairs of province ids whose
+    pixels share an edge, and the number of border pixels left out because one of the two
+    colours is no province (`colours`: raw 3-byte BGR -> province id). Only pairs of known
+    provinces are kept, so memory follows the number of provinces, not the picture. pairs is
+    None when the scan was given up after MAX_UNKNOWN_BORDER_PIXELS such pixels."""
     data, offset, width, height, stride = bitmap
     n = width * 3
     pairs = set()
     add = pairs.add
+    province = colours.get
+    unknown = 0
     previous = None
     for y in range(height):
         row = data[offset + y * stride:offset + y * stride + n]
@@ -75,9 +92,15 @@ def _colour_pairs(path: Path):
                     a = base[p * 3:p * 3 + 3]
                     b = other[p * 3:p * 3 + 3]
                     if a != b:
-                        add((a, b) if a < b else (b, a))
+                        pa, pb = province(a), province(b)
+                        if pa is None or pb is None:
+                            unknown += 1
+                        elif pa != pb:
+                            add((pa, pb) if pa < pb else (pb, pa))
+        if unknown > MAX_UNKNOWN_BORDER_PIXELS:
+            return None, unknown
         previous = row
-    return pairs
+    return pairs, unknown
 
 
 def _areas(text: str):
@@ -153,9 +176,34 @@ class MapData:
         self._stamp = file_stamp(_core_files(self.game_dir))
         try:
             self._load()
-        except (OSError, ValueError, struct.error) as ex:
-            self.reason = f'map files unreadable: {type(ex).__name__}'
+        except OSError as ex:
+            self.reason = f'map files unreadable: {self._named(ex)}'
             self.transient = True
+        except (ValueError, struct.error) as ex:
+            # The files were read but not understood: tried again when they change, not on every question.
+            self.reason = f'map files could not be understood ({type(ex).__name__})'
+
+    def _named(self, ex: OSError):
+        # The file a read error is about, relative to the game folder (never the folder's own path).
+        try:
+            name = Path(ex.filename)
+        except TypeError:
+            return type(ex).__name__
+        try:
+            name = name.relative_to(self.game_dir).as_posix()
+        except ValueError:
+            name = name.name
+        return f'{name} ({type(ex).__name__})'
+
+    def status(self):
+        """What the server status shows about this map: whether it is usable, why not, and what it
+        could not take into account."""
+        out = dict(read=True, available=self._available)
+        if self.reason:
+            out['reason'] = self.reason
+        if self.notes:
+            out['notes'] = list(self.notes)
+        return out
 
     @property
     def available(self):
@@ -173,15 +221,25 @@ class MapData:
 
     def _load(self):
         map_dir = self.game_dir / 'map'
+        for name in ('definition.csv', 'provinces.bmp'):
+            if not (map_dir / name).is_file():
+                self.reason = f'map/{name} is missing'
+                return
         colours = {}
         land = set()
         ocean = set()
+        bad_rows = 0
         for line in (map_dir / 'definition.csv').read_text(encoding='latin-1').splitlines():
             parts = line.split(';')
-            if len(parts) < 5 or not parts[0].strip().isdigit():
+            pid = _whole(parts[0]) if len(parts) >= 5 else None
+            if pid is None:
                 continue
-            pid = int(parts[0])
-            colours[bytes((int(parts[3]), int(parts[2]), int(parts[1])))] = pid
+            red, green, blue = (_whole(x) for x in parts[1:4])
+            if None in (red, green, blue) or max(red, green, blue) > 255:
+                # One damaged row costs that province, not the whole map.
+                bad_rows += 1
+                continue
+            colours[bytes((blue, green, red))] = pid
             ptype = parts[4].strip()
             if ptype == 'land':
                 land.add(pid)
@@ -205,23 +263,30 @@ class MapData:
             for rid, provinces, _ in _areas(path.read_text(encoding='utf-8-sig', errors='replace')):
                 for p in provinces:
                     self.region_of[p] = rid
-        if not colours or not self.state_of:
-            self.reason = 'definition.csv or history/states is empty'
+        if not colours:
+            self.reason = 'map/definition.csv lists no province'
             return
-        pairs = _colour_pairs(map_dir / 'provinces.bmp')
+        if not self.state_of:
+            self.reason = 'history/states assigns no province to a state'
+            return
+        bitmap = _bitmap(map_dir / 'provinces.bmp')
+        if isinstance(bitmap, str):
+            self.reason = bitmap
+            return
+        pairs, unknown = _province_pairs(bitmap, colours)
+        bitmap = None
         if pairs is None:
-            problem = _bitmap(map_dir / 'provinces.bmp')
-            self.reason = problem if isinstance(problem, str) else 'provinces.bmp could not be read'
+            self.reason = (f'provinces.bmp is not the province map of definition.csv: more than '
+                           f'{MAX_UNKNOWN_BORDER_PIXELS:,} border pixels have a colour that is no province')
             return
-        if pairs and not any(a in colours and b in colours for a, b in pairs):
+        if unknown and not pairs:
             # Zero links would read as "no border anywhere"; the two files do not belong together.
             self.reason = 'the colours in provinces.bmp match no province in definition.csv'
             return
         provinces = set()
-        for a, b in pairs:
-            pa, pb = colours.get(a), colours.get(b)
+        for pa, pb in pairs:
             if pa in land and pb in land:
-                provinces.add((pa, pb) if pa < pb else (pb, pa))
+                provinces.add((pa, pb))
             elif pa in ocean and pb in ocean:
                 self.sea_links.setdefault(pa, set()).add(pb)
                 self.sea_links.setdefault(pb, set()).add(pa)
@@ -229,15 +294,17 @@ class MapData:
                 self.coastal_sea.setdefault(pa, set()).add(pb)
             elif pb in land and pa in ocean:
                 self.coastal_sea.setdefault(pb, set()).add(pa)
+        # Seen before adjacencies.csv takes impassable borders out: a map whose only land borders are impassable is still a map.
+        land_borders = any(a in self.state_of and b in self.state_of for a, b in provinces)
         straits = set()
         adjacencies = map_dir / 'adjacencies.csv'
         if adjacencies.is_file():
             # Every row counts, with or without a header line (a header has no numeric ids).
             for line in adjacencies.read_text(encoding='latin-1').splitlines():
                 parts = line.split(';')
-                if len(parts) < 3 or not parts[0].strip().isdigit() or not parts[1].strip().isdigit():
+                if len(parts) < 3 or _whole(parts[0]) is None or _whole(parts[1]) is None:
                     continue
-                a, b = sorted((int(parts[0]), int(parts[1])))
+                a, b = sorted((_whole(parts[0]), _whole(parts[1])))
                 kind = parts[2].strip()
                 rule = parts[8].strip() if len(parts) > 8 else ''
                 if kind == 'impassable':
@@ -270,6 +337,15 @@ class MapData:
                     continue
                 self.neighbours.setdefault(sa, {})[sb] = kind
                 self.neighbours.setdefault(sb, {})[sa] = kind
+        if not self.links and not land_borders:
+            # No link at all is a picture that is not this map (one colour, sea only), not a world
+            # without borders: every border answer would be a confident "no".
+            self.reason = 'provinces.bmp shows no border between two land provinces that belong to states'
+            return
+        if bad_rows:
+            self.notes.append(f'map/definition.csv: {bad_rows} province row(s) skipped (a colour value is not a whole number from 0 to 255); borders of those provinces are missing')
+        if unknown:
+            self.notes.append(f'map/provinces.bmp: {unknown} border pixel(s) have a colour that is no province in map/definition.csv; borders there are missing')
         # Province adjacency over crossable links only. Intelligence.province_links() reads
         # this cache, so supply and rail steps never run through impassable states.
         self._padj = adjacent
@@ -278,4 +354,19 @@ class MapData:
 
 @fresh_cache(_map_sources, keep=lambda m: m is None or m.available or not m.transient, maxsize=2)
 def map_data(game_dir: Path | None):
-    return MapData(game_dir) if game_dir is not None else None
+    if game_dir is None:
+        return None
+    m = MapData(game_dir)
+    _LATEST[Path(game_dir)] = m
+    for old in list(_LATEST)[:-2]:
+        _LATEST.pop(old, None)
+    return m
+
+
+def map_status(game_dir: Path | None):
+    """The state of the map read last for this game folder, for the server status. It reads
+    nothing: a map that no tool has needed yet is reported as not read."""
+    if game_dir is None:
+        return None
+    m = _LATEST.get(Path(game_dir))
+    return m.status() if m is not None else dict(read=False, note='The map is read together with the first save.')

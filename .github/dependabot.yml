@@ -1,0 +1,9 @@
+# Keeps the commit-pinned GitHub Actions in .github/workflows current.
+# Python packages are refreshed by hand with the one command in CONTRIBUTING.md
+# ("Updating the dependencies"), because requirements.lock is generated, not edited.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

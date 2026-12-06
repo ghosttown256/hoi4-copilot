@@ -1,3 +1,5 @@
+# HOI4 Co-Pilot — Copyright (c) 2026 ghosttown256
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE.
 """“What can I do now?” — decisions and national focuses for a country, from the
 installed game's rules checked against the save by the small trigger evaluator.
 
@@ -5,19 +7,32 @@ Each requirement is met / not met / unknown; unknown is never turned into a gues
 """
 from __future__ import annotations
 
+from copy import deepcopy
+
 from .clausewitz import Block, value
-from .errors import CopilotError
-from .gamefiles import _read, lenient_parse, render
-from .triggers import IGNORE, _country, combine_and, complete_context, entry, evaluate, flags_used, variables_used
+from .gamefiles import put, render
+from .triggers import IGNORE, _country, combine_and, combine_or, complete_context, entry, evaluate, flags_used, variables_used
 
 MAX_RULE = 90
 MAX_FAILED, MAX_UNKNOWN = 3, 2
 MAX_NEXT = 4    # focuses a focus opens, named on its row
 MAX_LATER = 8   # decisions a category does not show yet, listed when the category is asked for by name
+MAX_TARGET_FAILED = 2   # failed rules named for one target that is not ready
+MAX_EXCLUDES = 3
+MAX_DESCRIPTION = 200
+MAX_UNKNOWN_CATEGORIES = 10
+MAX_MEMO = 8    # evaluated decision lists kept per country (one per category filter)
 WORD = {True: 'yes', False: 'no', None: 'unknown'}
-# Rule keys this module does not read. What they mean has to be confirmed against the
-# installed game, so a row that carries one says so (`not_evaluated`) and is otherwise unchanged.
-NOT_READ = ('custom_cost_trigger', 'activation', 'days_mission_timeout')
+ORDER = {'yes': 0, 'unknown': 1, 'no': 2}
+# Rule keys of a mission. The module does not evaluate them, so a row that carries one says so
+# (`not_evaluated`); the player cannot start a mission, so such a row is never ready "yes".
+NOT_READ = ('activation', 'days_mission_timeout')
+# Index labels for shared_focus / joint_focus blocks: they name no focus tree.
+PSEUDO_TREES = (None, 'shared', 'joint')
+OMITTED_NOTE = ('not_ready_omitted / visibility_unknown_omitted count decisions left out of this list: generic decisions '
+                '(not this country\'s own) that are not ready now, or whose visibility the server cannot decide. Those inside a '
+                'listed category are part of its hidden count and of decisions_total; visibility_unknown_categories names '
+                'categories left out whole. Call again with category=<category key> to list them with their failed rules.')
 
 
 def _rule_text(e):
@@ -93,6 +108,11 @@ def _expand(entries, ctx, state, keep_from):
             if state is None and not keep_from and any(_mentions_from(x) for x in chain):
                 i = j
                 continue
+            if key != 'if':
+                # An else / else_if with no if before it is not a construct read here: unknown.
+                out.append((e, None))
+                i = j
+                continue
             for x in chain:
                 cond = True if x.key.lower() == 'else' else evaluate(x.value.block('limit'), ctx, state)
                 if cond is None:
@@ -126,9 +146,17 @@ def _numbers(row, block, ctx):
     used = variables_used(block, ctx) if block is not None else {}
     if used:
         row['variables'] = used
+        _cut(row, 'variables', used, variables_used(block, ctx, limit=None))
     flags = flags_used(block, ctx) if block is not None else {}
     if flags:
         row.setdefault('flags', {}).update(flags)
+        _cut(row, 'flags', flags, flags_used(block, ctx, limit=None))
+
+
+def _cut(row, key, shown, every):
+    """<key>_total when the evidence dict was cut, as for the cut lists."""
+    if len(every) > len(shown):
+        row[key + '_total'] = len(every)
 
 
 def _context(intel, tag, c):
@@ -140,14 +168,31 @@ def _context(intel, tag, c):
     return done[1]
 
 
+def _days_left(days):
+    return isinstance(days, (int, float)) and not isinstance(days, bool) and days > 0
+
+
 def _decision_status(c):
+    """{decision: 'active' | 'cooldown' | another saved state} for non-targeted decisions.
+
+    `active` is read the way the trigger context reads it for has_decision (state = active, or a
+    decision_to_remove entry), so a row and a rule in one answer agree. A cooldown needs days left
+    in either list. Any other saved state is passed on as it is: what it means is not confirmed.
+    """
     status = {}
     ds = c.block('decision_status')
     for b in (ds.blocks('active_timed_decision') if ds is not None else []):
-        status[b.get('decision')] = 'active' if b.get('state') != 're_enable_cooldown' else 'cooldown'
+        state = b.get('state')
+        if state == 'active':
+            status[b.get('decision')] = 'active'
+        elif state != 're_enable_cooldown':
+            status[b.get('decision')] = state if isinstance(state, str) else 'unknown'
+        elif _days_left(b.get('days')):
+            status[b.get('decision')] = 'cooldown'
     for b in (ds.blocks('decision_to_remove') if ds is not None else []):
         # Taken and still in effect until its days_remove run out.
-        status.setdefault(b.get('decision'), 'active')
+        if status.get(b.get('decision')) not in ('active', 'cooldown'):
+            status[b.get('decision')] = 'active'
     for b in (ds.blocks('decision_to_re_enable') if ds is not None else []):
         days = b.get('days')
         if isinstance(days, (int, float)) and days > 0:
@@ -213,33 +258,100 @@ def _targeted_decision_status(c):
     return out
 
 
+def _note(reqs, results, failed, unknown, prefix=''):
+    """Add evaluated requirements to a row's results, naming the failed and the unknown ones."""
+    for e, r in reqs:
+        results.append(r)
+        if r is False:
+            failed.append(prefix + _rule_text(e))
+        elif r is None:
+            unknown.append(prefix + _rule_text(e))
+
+
+def _target_entry(label_key, label, avail_reqs, tstatus):
+    """One target that is shown but not ready, with the rules that fail for it."""
+    row = {label_key: label}
+    reasons = [('already active' if tstatus == 'active' else 'on cooldown') if e is None else _rule_text(e)
+               for e, r in avail_reqs if r is False]
+    _listed(row, 'failed', reasons, MAX_TARGET_FAILED)
+    return row
+
+
 def decisions(intel, tag, c, category_filter='', limit=40):
-    gd = intel.game
     ctx = _context(intel, tag, c)
+    # Evaluating every decision against every state is the expensive part and does not depend on
+    # `limit`, so it is kept per country and category filter for as long as the save's context lives.
+    memo = getattr(intel, '_decisions_memo', None)
+    if memo is None or memo[0] is not ctx:
+        memo = intel._decisions_memo = (ctx, {})
+    name = (category_filter or '').lower()
+    built = memo[1].get(name)
+    if built is None:
+        if len(memo[1]) >= MAX_MEMO:
+            memo[1].clear()
+        built = memo[1][name] = _evaluated_decisions(intel, tag, c, ctx, category_filter or '')
+    return _limited(built, limit)
+
+
+def _limited(built, limit):
+    """The evaluated categories cut to `limit` rows: ready rows first across all categories, then
+    unknown, then not ready, so a row the player cannot use never takes the place of one they can."""
+    cats = built['categories']
+    ranked = sorted((ORDER[d['ready']], ci, ri) for ci, cat in enumerate(cats) for ri, d in enumerate(cat['decisions']))
+    keep = {(ci, ri) for _, ci, ri in ranked[:max(0, limit)]}
+    out, total, shown = [], 0, 0
+    for ci, cat in enumerate(cats):
+        rows = [d for ri, d in enumerate(cat['decisions']) if (ci, ri) in keep]
+        omitted = cat.get('not_ready_omitted', 0) + cat.get('visibility_unknown_omitted', 0)
+        hidden = len(cat['decisions']) - len(rows) + omitted
+        total += len(cat['decisions']) + omitted
+        shown += len(rows)
+        cat = dict(cat, decisions=rows)
+        if hidden:
+            cat['hidden'] = hidden
+        if rows or hidden or cat.get('not_visible_yet'):
+            out.append(cat)
+    result = dict(categories=out, decisions_total=total, decisions_shown=shown)
+    result.update(built['extra'])
+    # The caller may shorten what it gets; the kept rows must stay whole.
+    return deepcopy(result)
+
+
+def _evaluated_decisions(intel, tag, c, ctx, category_filter):
+    gd = intel.game
     idx = gd.index()
     prefixes = (tag + '_', str(ctx.get('original_tag', tag)) + '_')
     status = _decision_status(c)
+    status_known = c.block('decision_status') is not None
     targeted_status = _targeted_decision_status(c)
+    targeted_running = {d for d, _ in targeted_status}
     taken_once = _decisions_taken_once(c)
     days_left = _decision_days(c)
     states = ctx['states']
     cats = {}
+    matched = 0
     for key, rec in idx['decision_category'].items():
         b = rec['block']
-        shown = combine_and([evaluate(b.block('allowed'), ctx), evaluate(b.block('visible'), ctx)])
         name = gd.name(key) or key
         asked = bool(category_filter) and category_filter.lower() in (key + ' ' + name).lower()
         if category_filter and not asked:
             continue
-        # A category asked for by name is shown even when its visibility is unknown (marked so), never dropped.
-        if shown is False or (shown is None and not key.startswith(prefixes) and not asked):
-            continue
-        cats[key] = dict(key=key, name=name, visible=shown, decisions=[], asked=asked)
+        matched += 1
+        shown = combine_and([evaluate(b.block('allowed'), ctx), evaluate(b.block('visible'), ctx)])
+        # A category asked for by name is listed even when its visibility is unknown (marked so). Any other
+        # category the game does not show, or may not show, gets rows only for decisions running in it.
+        listed = shown is True or (shown is None and (key.startswith(prefixes) or asked))
+        cats[key] = dict(key=key, name=name, visible=shown, decisions=[], asked=asked, listed=listed, reqs=[])
         if b.block('available') is not None:
-            cats[key]['not_evaluated'] = ['available']
+            # The category's own rule gates every decision in it.
+            cats[key]['reqs'] = _requirements(b.block('available'), ctx, keep_from=True)
+            cats[key]['available'] = WORD[combine_and([r for _, r in cats[key]['reqs']])]
     for key, rec in idx['decision'].items():
         cat = cats.get(rec.get('category'))
         if cat is None:
+            continue
+        running = status.get(key)
+        if not running and cat['visible'] is False:
             continue
         b = rec['block']
         targets = b.block('targets')
@@ -248,10 +360,15 @@ def decisions(intel, tag, c, category_filter='', limit=40):
         array = b.get('target_array') if b.get('target_array') is not None else b.block('target_array')
         country_target = not targeted and (b.block('target_trigger') is not None or targets is not None or array is not None)
         if b.get('fire_only_once') == 'yes' and not targeted and not country_target and key in taken_once:
+            if cat['listed']:
+                cat['taken_once_omitted'] = cat.get('taken_once_omitted', 0) + 1
             continue
         country_candidates = None
+        existing = ctx.get('existing')
+        # target_non_existing = yes: a country that does not exist (yet) can be the target.
+        non_existing = country_target and b.get('target_non_existing') == 'yes'
+        others_possible = False
         if country_target:
-            existing = ctx.get('existing')
             has_builtin_array = isinstance(array, str) and array.lower() in ('subjects', 'enemies', 'allies', 'faction_members')
             if has_builtin_array:
                 arr_l = array.lower()
@@ -267,16 +384,18 @@ def decisions(intel, tag, c, category_filter='', limit=40):
                     resolved_t = [_country(x, ctx) for x in raw_t]
                     if resolved_t and all(t is not None for t in resolved_t):
                         uniq = list(dict.fromkeys(resolved_t))
-                        country_candidates = [t for t in uniq if t in existing] if existing is not None else uniq
+                        country_candidates = uniq if existing is None or non_existing else [t for t in uniq if t in existing]
                 elif array is None and existing is not None:
                     country_candidates = sorted(existing)
+                    # Only the countries that exist are candidates here, so "none is ready" does not settle the others.
+                    others_possible = non_existing
         per_target = targeted or (country_candidates is not None)
         # With evaluated targets the FROM parts are checked per target below; otherwise nothing checks them.
         hidden = [('allowed', e, r) for e, r in _requirements(b.block('allowed'), ctx, keep_from=True)]
         hidden += [('visible', e, r) for e, r in _requirements(b.block('visible'), ctx, keep_from=not per_target)]
         shown = combine_and([r for _, _, r in hidden])
         own = key.startswith(prefixes) or rec.get('category', '').startswith(prefixes) or cat.get('asked')
-        if shown is False and cat.get('asked') and all(r is not False for where, _, r in hidden if where == 'allowed'):
+        if shown is False and not running and cat.get('asked') and all(r is not False for where, _, r in hidden if where == 'allowed'):
             # A category asked for by name also lists what the game does not show yet and why, so the
             # order of a chain is visible (e.g. when visibility depends on a country variable threshold).
             later = dict(key=key, name=gd.name(key) or key)
@@ -285,40 +404,68 @@ def decisions(intel, tag, c, category_filter='', limit=40):
             _listed(later, 'failed', [_rule_text(e) for where, e, r in hidden if where == 'visible' and r is False], MAX_FAILED)
             _numbers(later, b.block('visible'), ctx)
             cat.setdefault('not_visible_yet', []).append(later)
-        # Unknown visibility on another country's or generic decision is noise, not an option.
-        if shown is False or (shown is None and not own):
-            continue
-        reqs = _requirements(b.block('available'), ctx, keep_from=not per_target)
-        cost = b.get('cost')
-        cost = cost if isinstance(cost, (int, float)) else None
-        if cost is not None:
-            # Unknown political power is an unknown requirement, never a met one.
-            pp = ctx.get('has_political_power')
-            reqs.append((None, None if pp is None else pp >= cost))
+        # A decision the save says is running is always listed: its status and deadline are facts.
+        if not running:
+            if shown is False:
+                continue
+            # Unknown visibility on another country's or generic decision is noise, not an option: counted, not listed.
+            if not cat['listed'] or (shown is None and not own):
+                cat['visibility_unknown_omitted'] = cat.get('visibility_unknown_omitted', 0) + 1
+                continue
+        results, failed, unknown = [], [], []
+        _note(cat['reqs'], results, failed, unknown, 'category: ')
+        _note(_requirements(b.block('available'), ctx, keep_from=not per_target), results, failed, unknown)
+        custom_cost = b.block('custom_cost_trigger')
+        if custom_cost is not None:
+            _note(_requirements(custom_cost, ctx, keep_from=True), results, failed, unknown, 'custom cost: ')
+        raw_cost = b.get('cost')
+        cost = raw_cost if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
         target_ph = '<country>' if country_target else '<state>'
         row = dict(key=key, name=(gd.name(key) or key).replace('[From.GetName]', target_ph).replace('[FROM.GetName]', target_ph))
         if cost is not None:
             row['cost'] = cost
-        running = status.get(key)
+            # Unknown political power is an unknown requirement, never a met one.
+            pp = ctx.get('has_political_power')
+            affordable = None if pp is None else pp >= cost
+            results.append(affordable)
+            if affordable is not True:
+                (failed if affordable is False else unknown).append(f'political power >= {cost}')
+        elif raw_cost is not None:
+            # A script constant (@name) or a variable: the price is in the rules but not as a number.
+            row['cost_text'] = str(raw_cost)
+            results.append(None)
+            unknown.append(f'cost = {raw_cost} (not a number in the rule, so the price is unknown)')
         if running:
             row['status'] = running
-            if days_left.get(key):
+            if running in ('active', 'cooldown') and days_left.get(key):
                 # Remaining days on an active timed decision or mission.
                 row['days_left'] = days_left[key]
         if b.block('target_root_trigger') is not None:
-            reqs.extend(_requirements(b.block('target_root_trigger'), ctx, keep_from=True))
-        results = [r for _, r in reqs]
-        failed = [_rule_text(e) if e is not None else f'political power >= {cost}' for e, r in reqs if r is False]
-        unknown = [_rule_text(e) if e is not None else f'political power >= {cost}' for e, r in reqs if r is None]
+            _note(_requirements(b.block('target_root_trigger'), ctx, keep_from=True), results, failed, unknown)
         if shown is None:
             # An own decision whose visibility cannot be decided is not a confident option.
             row['visible'] = 'unknown'
             results.append(None)
             unknown += [f'{where}: {_rule_text(e)}' for where, e, r in hidden if r is None]
+        elif shown is False:
+            row['visible'] = 'no'
         if running and not targeted and not country_target:
             # Running or cooling down: it cannot be taken again now (a targeted one can, on another target).
-            results.append(False)
-            failed.insert(0, 'already active' if running == 'active' else 'on cooldown')
+            if running in ('active', 'cooldown'):
+                results.append(False)
+                failed.insert(0, 'already active' if running == 'active' else 'on cooldown')
+            else:
+                results.append(None)
+                unknown.insert(0, f'saved decision state "{running}" is not understood: it may be running')
+        skipped = [k for k in NOT_READ if any(e.key == k for e in b.entries())]
+        if skipped and not running and key not in targeted_running:
+            # A mission is started by the game (activation), never by the player.
+            if status_known:
+                results.append(False)
+                failed.insert(0, 'mission not running: the game starts it, the player cannot')
+            else:
+                results.append(None)
+                unknown.insert(0, 'mission: the save has no decision_status, so whether it is running is unknown')
         if country_target:
             if country_candidates is None:
                 # Targets come from a custom array or script; their conditions are not evaluated.
@@ -341,12 +488,14 @@ def decisions(intel, tag, c, category_filter='', limit=40):
                     if tstatus:
                         avail_reqs.insert(0, (None, False))
                     per = combine_and([tt, seen] + [r for _, r in avail_reqs])
+                    if per is True and existing is None and not non_existing:
+                        # Without a states block the save does not say whether the country exists.
+                        per = None
                     if per is True:
                         ready_countries.append(ctag)
                     elif per is False:
                         if tt is True and seen is True:
-                            reasons = [('already active' if tstatus == 'active' else 'on cooldown') if e is None else _rule_text(e) for e, r in avail_reqs if r is False][:2]
-                            not_ready_countries.append((ctag, reasons))
+                            not_ready_countries.append((ctag, avail_reqs, tstatus))
                     else:
                         unknown_countries.append(ctag)
                 clabel = lambda t: f'{intel.country_name(t)} ({t})' if intel.country_name(t) else t
@@ -362,13 +511,16 @@ def decisions(intel, tag, c, category_filter='', limit=40):
                 if not_ready_countries and (cat.get('asked') or not ready_countries):
                     row['targets_visible_not_ready'] = len(not_ready_countries)
                     cap_nr = 8 if cat.get('asked') else 4
-                    row['visible_not_ready'] = [dict(country=clabel(t), **({'failed': reasons} if reasons else {})) for t, reasons in not_ready_countries[:cap_nr]]
+                    row['visible_not_ready'] = [_target_entry('country', clabel(t), reqs, ts) for t, reqs, ts in not_ready_countries[:cap_nr]]
                 if unknown_countries and (cat.get('asked') or len(unknown_countries) <= 10):
                     cap_unk = 20 if cat.get('asked') else 10
                     row['unknown_targets'] = [clabel(t) for t in unknown_countries[:cap_unk]]
                     if len(unknown_countries) > cap_unk:
                         row['unknown_targets_total'] = len(unknown_countries)
-                results.append(True if ready_countries else (None if unknown_countries else False))
+                if others_possible and not ready_countries:
+                    row['targets'] = 'countries that exist were checked; countries that do not exist can be targets too (not evaluated)'
+                    skipped = skipped + ['target_non_existing']
+                results.append(True if ready_countries else (None if unknown_countries or others_possible else False))
         ready_targets_count = None
         if targeted and not ctx.get('states_known', True):
             row['targets'] = 'states (not in the save)'
@@ -393,13 +545,16 @@ def decisions(intel, tag, c, category_filter='', limit=40):
                 if seen is False:
                     continue
                 avail_reqs = _expand(avail_from, ctx, st, True) if avail_from else []
+                # Running or cooling down on this state, as the save records it per target.
+                tstatus = targeted_status.get((key, str(sid)))
+                if tstatus:
+                    avail_reqs.insert(0, (None, False))
                 per = combine_and([tt, seen] + [r for _, r in avail_reqs])
                 if per is True and not possible_only:
                     ready_states.append(sid)
                 elif per is False:
                     if tt is True and seen is True:
-                        reasons = [_rule_text(e) for e, r in avail_reqs if r is False][:2]
-                        not_ready_states.append((sid, reasons))
+                        not_ready_states.append((sid, avail_reqs, tstatus))
                 else:
                     unknown_states.append(sid)
             ready_targets_count = len(ready_states)
@@ -417,13 +572,16 @@ def decisions(intel, tag, c, category_filter='', limit=40):
             if not_ready_states and (cat.get('asked') or not ready_states):
                 row['targets_visible_not_ready'] = len(not_ready_states)
                 cap_nr = 8 if cat.get('asked') else 4
-                row['visible_not_ready'] = [dict(state=intel.state_label(s), **({'failed': reasons} if reasons else {})) for s, reasons in not_ready_states[:cap_nr]]
+                row['visible_not_ready'] = [_target_entry('state', intel.state_label(s), reqs, ts) for s, reqs, ts in not_ready_states[:cap_nr]]
             if unknown_states and not possible_only and (cat.get('asked') or len(unknown_states) <= 10):
                 row['unknown_targets'] = [intel.state_label(s) for s in unknown_states[:6]]
+                if len(unknown_states) > 6:
+                    row['unknown_targets_total'] = len(unknown_states)
             results.append(True if ready_states else (None if unknown_states else False))
         ready = combine_and(results)
-        # A generic decision that fails is noise, unless it is the one running now.
+        # A generic decision that fails is noise, unless it is the one running now: counted, not listed.
         if ready is False and not own and not running:
+            cat['not_ready_omitted'] = cat.get('not_ready_omitted', 0) + 1
             continue
         row['ready'] = WORD[ready]
         _listed(row, 'failed', failed, MAX_FAILED)
@@ -431,69 +589,74 @@ def decisions(intel, tag, c, category_filter='', limit=40):
         _numbers(row, b.block('available'), ctx)
         if shown is None:
             _numbers(row, b.block('visible'), ctx)
-        skipped = [k for k in NOT_READ if any(e.key == k for e in b.entries())]
         if skipped:
             row['not_evaluated'] = skipped
         days = b.get('days_remove')
         if isinstance(days, (int, float)):
             row['days_remove'] = days
-        if ready is True and not country_target:
+        # What one use of a custom cost takes is not read, so no count is given beside it.
+        if ready is True and not country_target and custom_cost is None:
             n = intel.repeatable_now(b, ctx, cost, targets_ready=ready_targets_count if targeted else None)
-            if n is not None and n != 1:
+            if n is not None:
                 row['max_now'] = n
         cat['decisions'].append(row)
-    order = {'yes': 0, 'unknown': 1, 'no': 2}
     out = []
+    unknown_cats, unknown_cat_decisions = [], 0
     for cat in cats.values():
-        cat.pop('asked', None)
+        listed = cat.pop('listed')
+        for temporary in ('asked', 'reqs'):
+            cat.pop(temporary)
         later = cat.get('not_visible_yet')
         if later and len(later) > MAX_LATER:
             cat['not_visible_yet'], cat['not_visible_yet_total'] = later[:MAX_LATER], len(later)
         if not cat['decisions'] and not later:
-            continue
+            if not listed:
+                # A generic category of unknown visibility: named and counted once, not given a line of its own.
+                if cat.get('visibility_unknown_omitted'):
+                    unknown_cats.append(cat['key'])
+                    unknown_cat_decisions += cat['visibility_unknown_omitted']
+                continue
+            if not cat.get('not_ready_omitted') and not cat.get('visibility_unknown_omitted'):
+                continue
         cat['visible'] = WORD[cat['visible']]
-        cat['decisions'].sort(key=lambda d: (order[d['ready']], d['key']))
+        cat['decisions'].sort(key=lambda d: (ORDER[d['ready']], d['key']))
         cat['ready'] = sum(1 for d in cat['decisions'] if d['ready'] == 'yes')
         out.append(cat)
     out.sort(key=lambda c: (-c['ready'], not c['key'].startswith(prefixes), c['key']))
-    total = sum(len(c['decisions']) for c in out)
-    shown = 0
-    for cat in out:
-        room = max(0, limit - shown)
-        if len(cat['decisions']) > room:
-            cat['hidden'] = len(cat['decisions']) - room
-            cat['decisions'] = cat['decisions'][:room]
-        shown += len(cat['decisions'])
-    return dict(categories=[c for c in out if c['decisions'] or c.get('hidden')], decisions_total=total, decisions_shown=shown)
+    extra = {}
+    not_ready = sum(c.get('not_ready_omitted', 0) for c in out)
+    visibility_unknown = sum(c.get('visibility_unknown_omitted', 0) for c in out) + unknown_cat_decisions
+    if not_ready:
+        extra['not_ready_omitted'] = not_ready
+    if visibility_unknown:
+        extra['visibility_unknown_omitted'] = visibility_unknown
+    _listed(extra, 'visibility_unknown_categories', unknown_cats, MAX_UNKNOWN_CATEGORIES)
+    if extra:
+        extra['omitted_note'] = OMITTED_NOTE
+    if category_filter:
+        # Lets the caller tell "no category has this name" from "it matched and shows nothing now".
+        extra['categories_matched'] = matched
+    return dict(categories=out, extra=extra)
 
 
-def _shared_focuses(gd, tree):
-    """Shared focuses a tree pulls in: the ones it names with `shared_focus = <id>` and every
-    shared focus below them (through prerequisites). Read from the game files, because the
-    index files every shared focus under the pseudo-tree 'shared'."""
-    cache = getattr(gd, '_tree_shared', None)
-    if cache is None:
-        roots, needs = {}, {}
-        for path in gd._files('national_focus'):
-            text = _read(path)
-            if text is None:
-                continue
-            try:
-                for key, block in lenient_parse(text).children():
-                    if key == 'focus_tree':
-                        roots.setdefault(block.get('id'), set()).update(x for x in block.values('shared_focus') if isinstance(x, str))
-                    elif key == 'shared_focus' and isinstance(block.get('id'), str):
-                        needs.setdefault(block.get('id'), {f for p in block.blocks('prerequisite') for f in p.values('focus')})
-            except CopilotError:
-                continue
-        cache = gd._tree_shared = (roots, needs)
-    roots, needs = cache
-    found = set(roots.get(tree, ())) & needs.keys()
-    while True:
-        more = {k for k, need in needs.items() if k not in found and need & found}
-        if not more:
-            return found
-        found |= more
+def _stable_branch_gate(block):
+    # Branch visibility is cached when the game loads or refreshes the tree. The
+    # present value of a flag, for example, cannot reconstruct it at that time.
+    for requirement in block.entries():
+        key = (requirement.key or '').lower()
+        if key in ('always', 'has_dlc') and isinstance(requirement.value, str):
+            continue
+        if key in ('and', 'or', 'not') and isinstance(requirement.value, Block) and _stable_branch_gate(requirement.value):
+            continue
+        return False
+    return True
+
+
+def _trees_of(rec):
+    """The focus trees a focus belongs to: its own, or for a shared or joint focus the trees that pull it in."""
+    if rec is None:
+        return set()
+    return {rec['tree']} if rec.get('tree') not in PSEUDO_TREES else set(rec.get('trees') or ())
 
 
 def focuses(intel, tag, c, limit=15):
@@ -504,16 +667,69 @@ def focuses(intel, tag, c, limit=15):
     done = ctx['focuses']
     current = value(c.block('focus'), 'current')
     inferred = None
-    if tree is None and isinstance(current, str) and index.get(current, {}).get('tree') not in (None, 'shared'):
-        # The focus in progress belongs to the tree in use.
-        tree, inferred = index[current]['tree'], 'current focus'
-    members = ({k for k, rec in index.items() if rec.get('tree') == tree} | _shared_focuses(gd, tree)) if tree is not None else set()
+    if tree is None:
+        # The save names no tree: it is taken from the focus in progress, or from the completed focuses,
+        # only when they point to exactly one tree. Anything less stays unknown.
+        now = _trees_of(index.get(current)) if isinstance(current, str) else set()
+        if len(now) == 1:
+            tree, inferred = next(iter(now)), 'current focus'
+        else:
+            seen = [t for t in (_trees_of(index.get(f)) for f in done if isinstance(f, str)) if t]
+            common = set.intersection(*seen, *([now] if now else [])) if seen else set()
+            if len(common) == 1:
+                tree, inferred = next(iter(common)), 'completed focuses'
+    members = {key for key, rec in index.items()
+               if tree is not None and (rec.get('tree') == tree or tree in rec.get('trees', ()))}
     if not members:
         # Not identified is not "nothing available": say so instead of counting zero.
         note = (f'Focus tree {tree} is not in the installed game files, so the available focuses are unknown, not zero. Check that HOI4_GAME_DIR and the mods match the save.'
                 if tree is not None else
-                'The save does not name the country\'s focus tree (no focus_tree, no focus/tree), so the available focuses are unknown, not zero. Read them in the in-game focus tree.')
-        return dict(tree=tree, tree_name=gd.name(tree) if tree else None, current=current, available=[], available_total=None, tree_known=False, note=note)
+                'The save does not name the country\'s focus tree (no focus_tree, no focus/tree) and its saved focuses do not point to exactly one tree, so the available focuses are unknown, not zero. Read them in the in-game focus tree.')
+        return dict(tree=tree, tree_name=gd.name(tree) if tree else None, current=current, available=None, available_total=None, tree_known=False, note=note)
+    visibility = {}
+
+    def branch_visible(key):
+        if key in visibility:
+            return visibility[key]
+        if key not in members:
+            return None
+        # A cycle or an unrecognised gate has no proven visibility.
+        visibility[key] = None
+        block = index[key]['block']
+        gates = block.values('allow_branch')
+        if gates:
+            # An explicit gate replaces inherited gates.
+            result = combine_and(evaluate(gate, ctx) if isinstance(gate, Block) and _stable_branch_gate(gate) else None for gate in gates)
+        else:
+            groups = [p.values('focus') for p in block.blocks('prerequisite')]
+            result = combine_and(combine_or(branch_visible(parent) if isinstance(parent, str) else None for parent in group) for group in groups)
+        visibility[key] = result
+        return result
+
+    def locked_out(key):
+        """A completed focus excludes this one, so it can never be taken."""
+        rec = index.get(key)
+        return (rec is not None and key not in done
+                and any(f in done for m in rec['block'].blocks('mutually_exclusive') for f in m.values('focus')))
+
+    def successor(key, n):
+        """The label of a focus this one leads to, or None when a completed focus has closed the way to it."""
+        if locked_out(n['key']):
+            return None
+        groups = [[f for f in g.values('focus') if isinstance(f, str)] for g in index[n['key']]['block'].blocks('prerequisite')]
+        if any(g and all(locked_out(f) for f in g) for g in groups):
+            return None
+        # The other prerequisite groups that are still open: this focus alone does not unlock it.
+        needs = [' or '.join(gd.name(f) or f for f in g if not locked_out(f))
+                 for g in groups if g and key not in g and not any(f in done for f in g)]
+        inside = [', '.join(n['gives'])] if n.get('gives') else []
+        if needs:
+            inside.append('also needs ' + ' and '.join(needs))
+        return n['name'] + (f" ({'; '.join(inside)})" if inside else '')
+
+    capitulated = ctx.get('capitulated') is True
+    point_days = gd.focus_point_days()
+    progress = value(c.block('focus'), 'progress')
     out = []
     for key, rec in index.items():
         if key not in members or key in done:
@@ -525,40 +741,55 @@ def focuses(intel, tag, c, limit=15):
         excl = [f for m in b.blocks('mutually_exclusive') for f in m.values('focus')]
         if any(f in done for f in excl):
             continue
+        visible = True if key == current else branch_visible(key)
+        if visible is False:
+            continue
         reqs = _requirements(b.block('available'), ctx, keep_from=True)
-        ready = combine_and([r for _, r in reqs])
+        failed = [_rule_text(e) for e, r in reqs if r is False]
+        # Game rule: a capitulated country can start only focuses that set available_if_capitulated = yes.
+        blocked = capitulated and key != current and b.get('available_if_capitulated') != 'yes'
+        if blocked:
+            failed.insert(0, 'country has capitulated (the focus does not set available_if_capitulated = yes)')
+        ready = combine_and([visible, not blocked, *(r for _, r in reqs)])
         row = dict(key=key, name=gd.name(key) or key, ready=WORD[ready])
         cost = b.get('cost')
         if isinstance(cost, (int, float)):
-            row['days'] = round(cost * 7)
+            # Days per focus point come from the installed defines, as in the lookup and the focus section.
+            row['days'] = round(cost * point_days)
         if key == current:
             row['in_progress'] = True
-        _listed(row, 'failed', [_rule_text(e) for e, r in reqs if r is False], MAX_FAILED)
-        _listed(row, 'unknown', [_rule_text(e) for e, r in reqs if r is None], MAX_UNKNOWN)
+            if 'days' in row and isinstance(progress, (int, float)) and not isinstance(progress, bool):
+                row['days_left'] = max(0, round(row['days'] - progress))
+        _listed(row, 'failed', failed, MAX_FAILED)
+        unknown = [_rule_text(e) for e, r in reqs if r is None]
+        if visible is None:
+            row['visible'] = 'unknown'
+            unknown.insert(0, 'allow_branch: visibility at the last focus-tree refresh is unknown')
+        _listed(row, 'unknown', unknown, MAX_UNKNOWN)
         _numbers(row, b.block('available'), ctx)
         if b.block('bypass') is not None and b.block('bypass').entries():
             # An empty bypass = { } is never met in the game.
             # bypass = { … } met means the game skips the focus (completed at once, without its reward).
             row['bypass_now'] = WORD[evaluate(b.block('bypass'), ctx)]
-        if b.block('allow_branch') is not None:
-            row['not_evaluated'] = ['allow_branch']
-        if excl:
-            row['excludes'] = [gd.name(f) or f for f in excl[:3]]
+        _listed(row, 'excludes', [gd.name(f) or f for f in excl], MAX_EXCLUDES)
         # What it opens, with high-value rewards in brackets (e.g. "Focus Name (research slot)").
-        nxt = [n for n in gd.focus_leads_to(key) if n['key'] in members and n['key'] not in done]
-        if nxt:
-            row['leads_to'] = [n['name'] + (f" ({', '.join(n['gives'])})" if n.get('gives') else '') for n in nxt[:MAX_NEXT]]
-            if len(nxt) > MAX_NEXT:
-                row['leads_to_total'] = len(nxt)
+        nxt = [successor(key, n) for n in gd.focus_leads_to(key)
+               if n['key'] in members and n['key'] not in done and branch_visible(n['key']) is True]
+        _listed(row, 'leads_to', [label for label in nxt if label], MAX_NEXT)
         desc = gd.name(key + '_desc')
         if desc:
-            row['description'] = desc[:200]
+            put(row, 'description', desc, MAX_DESCRIPTION)
         out.append(row)
-    order = {'yes': 0, 'unknown': 1, 'no': 2}
-    out.sort(key=lambda f: (not f.get('in_progress'), order[f['ready']], f['key']))
+    out.sort(key=lambda f: (not f.get('in_progress'), ORDER[f['ready']], f['key']))
     result = dict(tree=tree, tree_name=gd.name(tree) if tree else None, current=current, available=out[:limit], available_total=len(out))
+    if len(out) > limit:
+        result.update(available_returned=limit, available_truncated=True)
     if any('bypass_now' in r for r in out[:limit]):
         result['bypass_note'] = 'bypass_now yes: the game skips this focus when it comes up (completed at once, without its reward); unknown: check in game.'
     if inferred:
         result['tree_inferred_from'] = inferred
+    if not out:
+        # Zero here is about the national focus tree only.
+        result['note'] = ('No national focus of this tree can be started now. Continuous focuses, which the player picks on the same '
+                          'screen, are not evaluated here; their rules: hoi4_lookup_game_data with query="*", category="continuous_focus".')
     return result

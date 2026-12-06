@@ -1,3 +1,5 @@
+# HOI4 Co-Pilot — Copyright (c) 2026 ghosttown256
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE.
 """Evidence-oriented projections over observed save layouts, without game-state writes."""
 from __future__ import annotations
 
@@ -5,14 +7,15 @@ from collections import Counter, deque
 import math
 import re
 from .clausewitz import Block, child, identifier, value
+from .errors import CopilotError
+from .saves import Snapshot
 
 
 def render_entry(e):
     from .gamefiles import render
     if isinstance(e.value,Block):return f'{e.key} {e.operator} {{ {render(e.value)} }}'
     return f'{e.key} {e.operator} {e.value}'
-from .errors import CopilotError
-from .saves import Snapshot
+
 
 TAG = re.compile(r'[A-Z0-9]{3}\Z')
 
@@ -24,7 +27,6 @@ def number(v):
 def finite(x):
     """A computed number, or None when it is inf/nan: such a value cannot be sent
     as JSON and tells the player nothing, so it is reported as unknown."""
-    import math
     return x if isinstance(x, int) or (isinstance(x, float) and math.isfinite(x)) else None
 
 
@@ -120,11 +122,14 @@ def average_efficiency(values, active=None):
     """Mean of the saved per-factory efficiency slots (already percentages).
 
     The save keeps one slot per factory position; when the active count is known
-    only the first `active` slots describe working factories."""
+    only the first `active` slots describe working factories, so a line with no
+    working factory has no efficiency to report."""
     nums = [number(x) for x in values]
     if not nums or any(x is None for x in nums):
         return None
     n = number(active)
+    if n is not None and n <= 0:
+        return None
     # A fractional count below one (e.g. 0.5) would select no slot at all; keep every slot then.
     if n is not None and 1 <= int(n) <= len(nums):
         nums = nums[:int(n)]
@@ -147,6 +152,15 @@ def order_kind(postfix, order_type=None):
     return ORDER_TYPES.get(order_type) or (text or None)
 
 
+# What a save may hold in focus/current while the focus slot is empty. One test for it, shared by the focus
+# section, the political power estimate and the briefing alert, so the three cannot disagree.
+NO_FOCUS = (None, '', 'none', '0', 0)
+
+
+def no_focus(current):
+    return not isinstance(current, bool) and current in NO_FOCUS
+
+
 def faction_label(b):
     # A faction the game or player renamed keeps its own name next to the template; prefer the explicit name.
     template = b.get('template')
@@ -160,10 +174,10 @@ def faction_label(b):
 PRODUCTION_FIELD_NOTES = dict(
     speed_raw='production per day in IC for the whole line, after efficiency and bonuses',
     cost_raw='IC per unit of the equipment',
-    speed_cost_ratio='units per day (speed_raw / cost_raw)',
+    speed_cost_ratio='speed_raw / cost_raw: arithmetic on the saved raw values, not a verified units-per-day output',
     produced_raw='IC already put into the unit in progress (between 0 and cost_raw); not a daily rate and not a total',
     avg_efficiency_pct='average production efficiency of the line\'s factories, %',
-    construction_panel='rebuilt construction panel breakdown: Total = Owned (factories_owned.panel_owned) + factories from exports; Given to Overlord = round(overlord_factor x Total); Trade imports = the civilian factories the saved deals cost; Consumer Goods = floor(share x (Total - Overlord + military factories)), share = base x the factors multiplied; for_construction = the rest. The game shows Owned as core factories (in_core_states + offsite) and From occupation (non_core_counted). in_use/unused assume an empty construction queue (the game counts factories building as In Use).',
+    construction_panel='rebuilt construction panel breakdown: Total = Owned (factories_owned.panel_owned) + factories from exports; Given to Overlord = round(overlord_factor x Total); Trade imports = the civilian factories the saved deals cost; Consumer Goods = floor(share x (Total - Overlord + military factories)), share = base x the factors multiplied; for_construction = the rest. factories_owned.panel_owned.tooltip_lines (present when the country has offsite factories) splits the same civilian count the way the in-game tooltip is read here: Owned = in_core_states + non_core_counted, From occupation = offsite. in_use/unused assume an empty construction queue (the game counts factories building as In Use).',
 )
 
 class Intelligence:
@@ -195,7 +209,6 @@ class Intelligence:
         if self._equipment is not None:
             return self._equipment
         result = {}
-        game = getattr(self, 'game', None)
         for archetype,b in named_children(self.root.block('equipments')):
             eid = identifier(b)
             if eid is not None:
@@ -204,13 +217,24 @@ class Intelligence:
                 mods = scalars(b.block('modules'))
                 bonus = scalars(b.block('design_team_bonus'))
                 row = dict(id=eid, archetype=archetype, name=b.get('name') or self.equipment_type_name(archetype), creator=b.get('creator'), version=b.get('version',b.get('max_version')), obsolete=b.get('obsolete')=='yes', is_frame=b.get('is_frame')=='yes', modules=mods, design_team_bonus=bonus, upgrades=[x.bare() for _,x in named_children(b.block('upgrades'))])
-                if game is not None and mods:
-                    calc = game.equipment_design_stats(archetype, mods, bonus)
-                    if calc:
-                        row.update(calc)
                 result[eid] = row
         self._equipment = result
         return result
+
+    def design_with_stats(self, row):
+        """A design row with its statistics from the installed game files (chassis/hull base + modules +
+        design_team_bonus). Computed for the designs an answer shows, not for every design of every country
+        in the save; the shared equipment index stays id, name, archetype and modules."""
+        game = getattr(self, 'game', None)
+        if game is None or not row.get('modules'):
+            return row
+        cache = self.__dict__.setdefault('_design_stats', {})
+        if row['id'] not in cache:
+            cache[row['id']] = game.equipment_design_stats(row['archetype'], row['modules'], row.get('design_team_bonus')) or {}
+        return dict(row, **cache[row['id']])
+
+    COMBAT_WIDTH_NOTE=('combat_width = sum of the battalions\' base widths from common/units. Width changes from researched '
+                       'technologies and doctrines are not applied, so the in-game width can differ.')
 
     def templates(self):
         if self._templates is not None:
@@ -234,13 +258,20 @@ class Intelligence:
         if self._manpower is not None:
             return self._manpower
         by_tag = {}
+        with_pool = Counter()
         for _,state in named_children(self.root.block('states')):
             pool = state.block('manpower_pool')
             tag = state.get('controller',state.get('owner'))
-            if pool is None or tag is None:
+            if tag is None:
                 continue
             entry = by_tag.setdefault(str(tag),dict(available=0,locked=0,total_population=0,controlled_states=0,complete=True))
             entry['controlled_states'] += 1
+            if pool is None:
+                # The state is held but adds nothing to the sums, so they are not the whole country.
+                entry['states_without_manpower_pool'] = entry.get('states_without_manpower_pool',0) + 1
+                entry['complete'] = False
+                continue
+            with_pool[str(tag)] += 1
             for src,dst in [('available','available'),('locked','locked'),('total','total_population')]:
                 n = number(pool.get(src))
                 if n is None:
@@ -248,6 +279,10 @@ class Intelligence:
                     entry[dst] = None
                 elif entry[dst] is not None:
                     entry[dst] += n
+        for tag,entry in by_tag.items():
+            if not with_pool[tag]:
+                # No pool at all was read: the sums are unknown, not zero.
+                entry.update(available=None,locked=None,total_population=None)
         self._manpower = by_tag
         return by_tag
 
@@ -259,12 +294,19 @@ class Intelligence:
             'conscription': {'disarmed_nation','volunteer_only','limited_conscription','extensive_conscription','service_by_requirement','all_adults_serve','scraping_the_barrel'},
             'economy': {'undisturbed_isolation','isolation','civilian_economy','low_economic_mobilisation','partial_economic_mobilisation','war_economy','tot_economic_mobilisation'},
         }
-        out=dict(ruling_party=value(p,'ruling_party'), political_power=value(p,'political_power',c.get('political_power')), base_stability_pct=percentage(c.get('stability')), base_war_support_pct=percentage(c.get('war_support')), command_power=c.get('command_power'), ideas_and_spirits=ideas, laws={k:next((i for i in ideas if i in options),None) for k,options in known_laws.items()}, evidence='country direct scalars and politics; base values may differ from modified in-game totals. ideas_and_spirits_names and law_names give the in-game name of each key (use those in answers)')
+        out=dict(ruling_party=value(p,'ruling_party'), political_power=value(p,'political_power',c.get('political_power')), base_stability_pct=percentage(c.get('stability')), base_war_support_pct=percentage(c.get('war_support')), command_power=c.get('command_power'), ideas_and_spirits=ideas, laws={k:next((i for i in ideas if i in options),None) for k,options in known_laws.items()}, evidence='country direct scalars and politics; base values may differ from modified in-game totals')
         # The keys are what rules and lookups use; the names are what the player sees (undisturbed_isolation = "Undisturbed Isolation").
         game=getattr(self,'game',None)
         if game is not None:
+            # The game files say which category every idea belongs to, so a held law is found whatever it is called
+            # (a mod's, a later patch's, a country's own). The name lists above are the fallback without game files.
+            idea_index=game.index()['idea']
+            for slot_key,idea_cat in self.LAW_SLOTS:
+                held=next((i for i in ideas if isinstance(i,str) and (idea_index.get(i) or {}).get('category')==idea_cat),None)
+                if held:out['laws'][slot_key]=held
             out['ideas_and_spirits_names']={i:game.idea_name(i) for i in ideas if isinstance(i,str) and game.idea_name(i)}
             out['law_names']={k:game.name(v) for k,v in out['laws'].items() if v and game.name(v)}
+            out['evidence']+='. ideas_and_spirits_names and law_names give the in-game name of each key (use those in answers)'
         # The leader and party popularity, so ruling-leader and ideology requirements can be read here too.
         leaders=self.country_leaders(c,value(p,'ruling_party')) if p is not None else None
         if leaders:
@@ -280,53 +322,77 @@ class Intelligence:
         return out
 
     SOURCES_READ=('ideas and laws','ruling leader traits','advisor traits','running decisions','landmark and other buildings',
-                  'dynamic modifiers','doctrines (grand doctrine, milestones, subdoctrines, rewards)','faction rules','balance of power')
+                  'dynamic modifiers','doctrines (grand doctrine, milestones, subdoctrines, rewards)','faction rules','balance of power',
+                  'autonomy level (of a subject)')
 
     def support_estimates(self,tag,c,p_out=None):
         """Estimated effective stability and war support from base scalars, ruling party popularity,
-        world tension, ideas/laws, hired advisor traits, running decisions, and at-war penalties."""
+        world tension, ideas/laws, hired advisor traits, running decisions, and at-war penalties.
+        range_pct is added when the save leaves the offensive/defensive war role open: the lowest and
+        highest value the estimate takes over the ways that role can fall."""
+        return self._support_estimates(tag,c,p_out)[0]
+
+    def _support_estimates(self,tag,c,p_out=None):
+        """(estimates, could_be). could_be[name] ('war_support', 'stability') is what the estimate could be, for
+        callers that must not decide on a guess: one percentage per way an unsaved war role can fall (a single
+        one when the role is saved or there is no war), in the same order for both names, or None when the
+        estimate leaves out a term that has no number at all."""
         gd=getattr(self,'game',None)
-        if gd is None or not gd.index()['idea']:return {}
+        if gd is None or not gd.index()['idea']:return {},{}
         p_out=p_out or self.politics(c)
-        idx=gd.index();traits=gd.leader_traits()
-        ideas=[x for x in (p_out.get('ideas_and_spirits') or ()) if isinstance(x,str)]
-        hired=self.hired_advisor_rows(tag,c) if tag else []
-        ds=c.block('decision_status')
-        running=list(dict.fromkeys(x for x in ([b.get('decision') for b in blocks(ds,'decision_to_remove')]+[b.get('decision') for b in blocks(ds,'active_timed_decision') if b.get('state')=='active']) if isinstance(x,str)))
-        out={}
+        out={};could_be={}
         from .ingredients import lines_for
+        clamp=lambda x:round(min(100.0,max(0.0,x)),2)
         enemies=self.enemies_of(tag) if tag else set()
-        offensive=defensive=False;instigator_unknown=False
+        offensive=defensive=False;unsettled_with=[]
         if enemies:
             edges=[e for e in self.war_relations() if tag in (e['first'],e['second'])]
             who=[self.war_instigator(e) for e in edges]
             offensive=any(w==tag for w in who);defensive=any(w not in (None,tag) for w in who)
-            instigator_unknown=not offensive and not defensive
+            # One war without a saved instigator leaves a role open, also next to a war whose role is saved.
+            unsettled_with=sorted({e['second'] if e['first']==tag else e['first'] for e,w in zip(edges,who) if w is None})
+        role_open=bool(enemies) and (bool(unsettled_with) or not (offensive or defensive))
+        open_roles=[r for r,known in (('offensive',offensive),('defensive',defensive)) if role_open and not known]
+        # Every way the open roles can fall. Both open: the country is at least one of the two.
+        scenarios=[('offensive',),('defensive',),('offensive','defensive')] if len(open_roles)==2 else [(),(open_roles[0],)] if open_roles else [()]
+        def role_note(what,points):
+            """The not_counted line for war-role terms left open; points = {role: percentage points}."""
+            if len(points)==2:
+                a,b=points['offensive'],points['defensive']
+                span=f'+/-{abs(a):g} %' if a==-b else f'{a:+g} % or {b:+g} %'
+            else:
+                span=f'{next(iter(points.values())):+g} % if it applies'
+            who=' with '+', '.join(unsettled_with) if unsettled_with and (offensive or defensive) else ''
+            return f'{what}: the save does not record who started the war{who} ({span})'
         # War support first: at war, stability depends on it (war_support_during_war).
-        base_ws=p_out.get('base_war_support_pct');ws_pct=None
+        base_ws=p_out.get('base_war_support_pct');ws_pct=None;ws_by={};loose_w=False
         if base_ws is not None:
             lines=[dict(source='base',key='base_war_support',name='Base War Support',pct=base_ws)]
+            unsettled_w=[]
             wt=self.world_tension();wt_impact=gd.define_number('NCountry.WAR_SUPPORT_TENSION_IMPACT',0.4)
             if wt is not None and wt.get('pct') is not None and wt_impact is not None:
                 lines.append(dict(source='world_tension',key='WAR_SUPPORT_TENSION_IMPACT',name=f"World Tension ({wt['pct']}%)",pct=round(wt['pct']*wt_impact,2)))
-            unsettled_w=[]
+            elif wt_impact:
+                # No line rather than a 0 % line: the tension is unknown, not zero.
+                unsettled_w.append('world tension: the save holds no readable value');loose_w=True
             # Offensive / defensive war (NCountry.WAR_SUPPORT_OFFNSIVE_WAR -0.2, WAR_SUPPORT_DEFENSIVE_WAR +0.2).
-            if offensive:
-                v=gd.define_number('NCountry.WAR_SUPPORT_OFFNSIVE_WAR',-0.2)
-                if v:lines.append(dict(source='at_war',key='WAR_SUPPORT_OFFNSIVE_WAR',name='Offensive war',pct=round(v*100,2)))
-            if defensive:
-                v=gd.define_number('NCountry.WAR_SUPPORT_DEFENSIVE_WAR',0.2)
-                if v:lines.append(dict(source='at_war',key='WAR_SUPPORT_DEFENSIVE_WAR',name='Defensive war',pct=round(v*100,2)))
-            if instigator_unknown:unsettled_w.append('offensive or defensive war: the save does not record who started the war (+/-20 %)')
+            war_term={'offensive':round((gd.define_number('NCountry.WAR_SUPPORT_OFFNSIVE_WAR',-0.2) or 0)*100,2),
+                      'defensive':round((gd.define_number('NCountry.WAR_SUPPORT_DEFENSIVE_WAR',0.2) or 0)*100,2)}
+            if offensive and war_term['offensive']:lines.append(dict(source='at_war',key='WAR_SUPPORT_OFFNSIVE_WAR',name='Offensive war',pct=war_term['offensive']))
+            if defensive and war_term['defensive']:lines.append(dict(source='at_war',key='WAR_SUPPORT_DEFENSIVE_WAR',name='Defensive war',pct=war_term['defensive']))
+            if open_roles:unsettled_w.append(role_note(' or '.join(open_roles)+' war',{r:war_term[r] for r in open_roles}))
             # Penalties the engine stores directly in the save (e.g. heroes_dying_war_support_penalty for "Combat Casualties").
             for k,v in c.scalars().items():
                 if str(k).endswith('_war_support_penalty') and number(v):
                     lines.append(dict(source='saved_penalty',key=k,name=self.WAR_SUPPORT_PENALTY_NAMES.get(k,k.replace('_war_support_penalty','').replace('_',' ').capitalize()),pct=round(number(v)*100,2)))
             held,unsettled_h=lines_for(self,tag,c,'war_support_factor') if tag else ([],[])
-            lines+=held;unsettled_w+=unsettled_h
+            lines+=held;unsettled_w+=unsettled_h;loose_w=loose_w or bool(unsettled_h)
             unclamped=round(sum(l['pct'] for l in lines),2)
-            ws_pct=round(min(100.0,max(0.0,unclamped)),2)
-            ws=dict(estimated_pct=ws_pct,unclamped_pct=unclamped,lines=lines,complete=False,not_counted=unsettled_w,sources_read=self.SOURCES_READ+('offensive/defensive war','war support penalties the save holds (casualties, bombing, convoys)'))
+            ws_pct=clamp(unclamped)
+            ws=dict(estimated_pct=ws_pct,unclamped_pct=unclamped,lines=lines,complete=False,not_counted=unsettled_w or None,sources_read=self.SOURCES_READ+('offensive/defensive war','war support penalties the save holds (casualties, bombing, convoys), added with their saved sign'))
+            ws_by={s:clamp(unclamped+sum(war_term[r] for r in s)) for s in scenarios}
+            if open_roles:ws['range_pct']=[min(ws_by.values()),max(ws_by.values())]
+            could_be['war_support']=None if loose_w else [ws_by[s] for s in scenarios]
             eff=self.war_support_modifiers(ws_pct,bool(enemies))
             if eff:ws['effects']=eff
         base_stab=p_out.get('base_stability_pct')
@@ -341,10 +407,13 @@ class Intelligence:
                 f=pop_factor+extra
                 lines.append(dict(source='ruling_party_popularity',key=ruling,name=f'Ruling party popularity ({round(pop_pct,1)}% x {round(f,3)})',pct=round(pop_pct*f,2)))
             held,unsettled_s=lines_for(self,tag,c,'stability_factor') if tag else ([],[])
-            lines+=held
+            # Held sources whose popularity factor the save does not hold were taken as 0 in the line above: name them.
+            if tag and pop_pct is not None and pop_factor is not None:unsettled_s+=[f'{x}: party_popularity_stability_factor' for x in lines_for(self,tag,c,'party_popularity_stability_factor',scale=1)[1] if x not in unsettled_s]
+            lines+=held;loose_s=bool(unsettled_s)
             for k,v in c.scalars().items():
                 if str(k).endswith('_stability_penalty') and number(v):
                     lines.append(dict(source='saved_penalty',key=k,name=k.replace('_stability_penalty','').replace('_',' ').capitalize(),pct=round(number(v)*100,2)))
+            st_by={s:0.0 for s in scenarios}   # what each way the war role can fall adds to the lines
             if enemies:
                 war_base=gd.define_number('NCountry.BASE_STABILITY_WAR_FACTOR',-0.2)
                 if war_base:lines.append(dict(source='at_war',key='BASE_STABILITY_WAR_FACTOR',name='At War',pct=round(war_base*100,2)))
@@ -353,55 +422,106 @@ class Intelligence:
                 wdv=number(wd.get('stability_factor')) if wd is not None else None
                 if wdv and ws_pct is not None:
                     lines.append(dict(source='war_support_during_war',key='war_support_during_war',name=f'War Support ({ws_pct}%)',pct=round(wdv*(1-ws_pct/100)*100,2)))
-                elif wdv:unsettled_s.append('war_support_during_war: war support unknown')
-                wkeys=('offensive_war_stability_factor',) if offensive and not defensive else (('defensive_war_stability_factor',) if defensive and not offensive else ('offensive_war_stability_factor',))
-                for mk in wkeys:
+                    for s in scenarios:st_by[s]+=wdv*(ws_pct-ws_by[s])
+                    if open_roles or loose_w:
+                        unsettled_s.append('war_support_during_war: follows the war support estimate, which leaves terms out (war_support_estimate.not_counted)')
+                        loose_s=loose_s or loose_w
+                elif wdv:unsettled_s.append('war_support_during_war: war support unknown');loose_s=True
+                # offensive_/defensive_war_stability_factor count for the roles the save settles (both when the country attacks
+                # in one war and defends in another); for a role it leaves open they are named, not guessed.
+                open_points={};open_names=[]
+                for role,known in (('offensive',offensive),('defensive',defensive)):
+                    mk=f'{role}_war_stability_factor'
                     wl,wu=lines_for(self,tag,c,mk)
-                    lines+=[dict(l,name=f"{l['name']} ({mk})") for l in wl];unsettled_s+=wu
+                    if known:
+                        lines+=[dict(l,name=f"{l['name']} ({mk})") for l in wl];unsettled_s+=[u for u in wu if u not in unsettled_s];loose_s=loose_s or bool(wu)
+                    elif role in open_roles and (wl or wu):
+                        open_points[role]=round(sum(l['pct'] for l in wl),2);open_names+=[l['name'] for l in wl]
+                        unsettled_s+=[u for u in wu if u not in unsettled_s];loose_s=loose_s or bool(wu)
+                        for s in scenarios:
+                            if role in s:st_by[s]+=open_points[role]
+                if open_points:
+                    what=' or '.join(f'{r}_war_stability_factor' for r in open_points)
+                    if open_names:what+=' ('+', '.join(dict.fromkeys(open_names))+')'
+                    unsettled_s.append(role_note(what,open_points))
             unclamped=round(sum(l['pct'] for l in lines),2)
-            est_pct=round(min(100.0,max(0.0,unclamped)),2)
+            est_pct=clamp(unclamped)
             out['stability_estimate']=dict(estimated_pct=est_pct,unclamped_pct=unclamped,lines=lines,complete=False,
-                                          not_counted=unsettled_s,sources_read=self.SOURCES_READ)
+                                          not_counted=unsettled_s or None,sources_read=self.SOURCES_READ)
+            st_vals=[clamp(unclamped+st_by[s]) for s in scenarios]
+            if min(st_vals)!=max(st_vals):out['stability_estimate']['range_pct']=[min(st_vals),max(st_vals)]
+            could_be['stability']=None if loose_s else st_vals
             eff=self.stability_modifiers(est_pct)
             if eff:out['stability_estimate']['effects']=eff
         if base_ws is not None:
             out['war_support_estimate']=ws
-        return out
+        return out,could_be
 
     LAW_SLOTS=(('economy','economy'),('trade','trade_laws'),('conscription','mobilization_laws'))
+    LAW_ESTIMATE_NOTE=('Rows with based_on_estimate have a has_war_support / has_stability rule. The save holds only base values, so the rule is '
+                       'checked against the estimates in politics (complete: false): a yes or no stands only as far as the estimate does, and '
+                       'unknown means a term the estimate leaves out could change the answer. Confirm in game.')
+    LAW_NOT_LISTED_REASON=('removal_cost = -1 and no `available` block in the game files: these laws are left out of options, '
+                           'and whether the game offers them is not checked here. Read the law screen in game.')
 
     def laws_available(self,tag,c,p_out=None):
-        """Available economy, trade and conscription laws evaluated against the country's current state and
-        estimated effective stability / war support, with PP cost and modifiers."""
+        """Economy, trade and conscription laws the country could switch to, checked against its current state, with
+        PP cost and modifiers. The save holds only base stability / war support, so has_stability / has_war_support
+        rules are checked against the estimates: an answer stands only where every value the estimate could take
+        gives the same one, otherwise the rule is unknown; such rows are marked based_on_estimate."""
         from .actions import MAX_FAILED,MAX_UNKNOWN,WORD,_context,_listed,_requirements,_rule_text
         from .triggers import combine_and,evaluate
+        from .ingredients import has_key,lines_for
         gd=getattr(self,'game',None)
         if gd is None or not gd.index()['idea']:return None
         p_out=p_out or self.politics(c)
-        est=self.support_estimates(tag,c,p_out) if 'war_support_estimate' not in p_out and 'stability_estimate' not in p_out else p_out
-        ws_est=(est.get('war_support_estimate') or {}).get('estimated_pct')
-        st_est=(est.get('stability_estimate') or {}).get('estimated_pct')
-        ctx=dict(_context(self,tag,c),allow_estimated_support=True,
-                 estimated_war_support=ws_est/100.0 if ws_est is not None else None,
-                 estimated_stability=st_est/100.0 if st_est is not None else None)
+        est,could_be=self._support_estimates(tag,c,p_out)
+        ws_vals,st_vals=could_be.get('war_support'),could_be.get('stability')
+        base_ctx=_context(self,tag,c)
+        # One context per value the estimates could take (see _support_estimates); an estimate with an open term is not used.
+        ctxs=[dict(base_ctx,allow_estimated_support=True,
+                   estimated_war_support=ws_vals[i]/100.0 if ws_vals else None,
+                   estimated_stability=st_vals[i]/100.0 if st_vals else None) for i in range(max(len(ws_vals or ()),len(st_vals or ()),1))]
+        def settled(block):
+            got=[evaluate(block,x) for x in ctxs]
+            return got[0] if all(g is got[0] for g in got) else None
+        def requirements(block):
+            per=[_requirements(block,x,keep_from=True) for x in ctxs]
+            if any(len(l)!=len(per[0]) or any(a[0] is not b[0] for a,b in zip(l,per[0])) for l in per[1:]):
+                # An if / else chain took different branches: nothing in this block is settled.
+                return [(e,None) for e,_ in per[0]]
+            return [(e,r if all(l[i][1] is r for l in per) else None) for i,(e,r) in enumerate(per[0])]
+        def estimate_basis(*rule_blocks):
+            """What a row with a has_war_support / has_stability rule rests on; {} for a row without one."""
+            basis={}
+            for rule,name in (('has_war_support','war_support'),('has_stability','stability')):
+                if not any(has_key(b,rule) for b in rule_blocks if b is not None):continue
+                e=est.get(name+'_estimate')
+                if e is None:basis[name]='no estimate: the save holds no base value';continue
+                basis[name+'_pct']=e['estimated_pct']
+                if e.get('range_pct'):basis[name+'_range_pct']=e['range_pct']
+                if could_be.get(name) is None:basis[name+'_not_counted']=len(e.get('not_counted') or ())
+            return basis
         idx=gd.index()['idea'];slot_costs=gd.idea_slot_costs();pp=number(p_out.get('political_power'))
         out={}
         order={'yes':0,'unknown':1,'no':2}
-        from .ingredients import lines_for
         for slot_key,idea_cat in self.LAW_SLOTS:
             # <category>_cost_factor (e.g. mobilization_laws_cost_factor) scales the base PP cost multiplicatively: cost x (1 + sum(factors)).
             factor_lines,factor_unknown=lines_for(self,tag,c,f'{idea_cat}_cost_factor',scale=1) if tag else ([],[])
             factor=round(sum(l['pct'] for l in factor_lines),4)
             cur_key=(p_out.get('laws') or {}).get(slot_key)
             cur_rec=idx.get(cur_key) if cur_key else None
-            rem_reqs=_requirements(cur_rec['block'].block('allowed_to_remove'),ctx,keep_from=True) if cur_rec is not None and cur_rec['block'].block('allowed_to_remove') is not None else []
-            rows=[]
+            rem_block=cur_rec['block'].block('allowed_to_remove') if cur_rec is not None else None
+            rem_reqs=requirements(rem_block) if rem_block is not None else []
+            rows=[];not_listed=[]
             for key,rec in idx.items():
                 if rec.get('category')!=idea_cat or key==cur_key:continue
                 b=rec['block']
-                if b.get('removal_cost')==-1 and b.block('available') is None:continue
-                if evaluate(b.block('allowed'),ctx) is False or evaluate(b.block('visible'),ctx) is False:continue
-                reqs=list(rem_reqs)+_requirements(b.block('available'),ctx,keep_from=True)
+                if settled(b.block('allowed')) is False or settled(b.block('visible')) is False:continue
+                if b.get('removal_cost')==-1 and b.block('available') is None:
+                    # Left out, and said so: whether the game offers such a law has to be read in game.
+                    not_listed.append(dict(key=key,name=gd.name(key) or key));continue
+                reqs=list(rem_reqs)+requirements(b.block('available'))
                 cost=number(b.get('cost'))
                 if cost is None:cost=slot_costs.get(idea_cat,150)
                 base_cost=cost
@@ -416,11 +536,19 @@ class Intelligence:
                 failed=[_rule_text(e) for e,r in reqs if r is False]
                 if cost is not None and pp is not None and pp<cost:failed.append(f'political power {round(pp,1)} < {cost}')
                 _listed(row,'failed',failed,MAX_FAILED)
-                _listed(row,'unknown',[_rule_text(e) for e,r in reqs if r is None],MAX_UNKNOWN)
+                unknown=[_rule_text(e) for e,r in reqs if r is None]
+                # An "unknown" always names what could not be checked, also when that is the political power itself.
+                if cost is not None and pp is None:unknown.append('political power not readable in the save')
+                _listed(row,'unknown',unknown,MAX_UNKNOWN)
+                basis=estimate_basis(rem_block,b.block('available'),b.block('allowed'),b.block('visible'))
+                if basis:row['based_on_estimate']=basis
                 rows.append(row)
             rows.sort(key=lambda r:(order.get(r['ready'],1),r['key']))
-            if rows:
-                out[slot_key]=dict(current=cur_key,current_name=gd.name(cur_key) if cur_key else None,options=rows)
+            if rows or not_listed:
+                # No options key when every other law of the slot is in not_listed: an empty list would say there are none.
+                out[slot_key]=dict(current=cur_key,current_name=gd.name(cur_key) if cur_key else None,options=rows or None)
+                if not_listed:out[slot_key].update(not_listed=not_listed,not_listed_reason=self.LAW_NOT_LISTED_REASON)
+                if any('based_on_estimate' in r for r in rows):out[slot_key]['estimate_note']=self.LAW_ESTIMATE_NOTE
                 if factor_lines:out[slot_key]['cost_factor_from']=[dict(name=l['name'],factor=l['pct']) for l in factor_lines]
                 if factor_unknown:out[slot_key]['cost_factor_not_counted']=factor_unknown
         return out or None
@@ -435,21 +563,44 @@ class Intelligence:
         return False
 
     def world_tension(self):
-        """World tension in percent: the sum of the saved threat entries (one per act: "Rhineland",
-        "Declared war on Spain"), capped at 100 (the in-game top bar rounds down to a whole percentage).
-        Triggers compare `threat` as 0-1 (game documentation). None when the save has no threat block."""
+        """World tension as dict(pct, saved, ...), from the first of three save layouts that is present:
+        1. threat = { threat = N }: one number, read as the 0-1 fraction that triggers compare (0.4 -> 40 %).
+           A number above 1 cannot be that fraction and may be a percentage, so it gets no percentage.
+        2. threat = { threat = { ... threat = N } ... }: one entry per act ("Rhineland", "Declared war on
+           Spain") in percentage points; pct is their sum.
+        3. no threat block, root world_tension = N: read as a percentage.
+        pct is kept within 0-100 (the in-game top bar rounds down to a whole percentage) and is None when it
+        cannot be read; `saved` is the number the save holds (for entries their sum, not limited).
+        Returns None when the save has neither a threat block nor a root world_tension."""
+        def within(pct):
+            pct=finite(pct)
+            return None if pct is None else round(min(max(pct,0),100),2)
         tb=self.root.block('threat')
         if tb is None:
-            wt=number(self.root.get('world_tension'))
-            return None if wt is None else dict(pct=round(min(wt,100),2),entries=None)
-        own=number(tb.get('threat'))
-        if own is not None:return dict(pct=round(min(own*100 if own<=1 else own,100),2),entries=None)
+            wt=finite(number(self.root.get('world_tension')))
+            return None if wt is None else dict(pct=within(wt),entries=None,saved=wt,
+                                                evidence='Root world_tension, read as a percentage (unit not verified against the in-game top bar).')
+        own=finite(number(tb.get('threat')))
+        if own is not None:
+            if own>1:
+                return dict(pct=None,entries=None,saved=own,
+                            evidence='threat/threat is one number above 1: it cannot be the 0-1 fraction this layout is read as and may be a percentage, so no percentage is given. Read the top bar in game.')
+            return dict(pct=within(own*100),entries=None,saved=own,
+                        evidence='threat/threat, one number read as a 0-1 fraction (unit not verified against the in-game top bar).')
         rows=[b for b in tb.blocks('threat')]
-        total=sum(number(b.get('threat')) or 0 for b in rows)
-        top=sorted(rows,key=lambda b:-(number(b.get('threat')) or 0))[:3]
-        return dict(pct=round(min(total,100),2),sum_of_entries=round(total,2),entries=len(rows),
-                    largest=[dict(label=b.get('label'),tag=b.get('tag'),date=b.get('date'),pct=round(number(b.get('threat')) or 0,2)) for b in top],
-                    evidence='Sum of the saved threat entries, capped at 100 (the in-game top bar displays the integer percentage).')
+        vals=[finite(number(b.get('threat'))) for b in rows]
+        unread=sum(v is None for v in vals)
+        # An entry without a readable number makes the sum unknown; it is not counted as 0 %.
+        total=None if unread else finite(sum(vals))
+        top=sorted(((v,b) for v,b in zip(vals,rows) if v is not None),key=lambda x:-x[0])[:3]
+        out=dict(pct=within(total),sum_of_entries=None if total is None else round(total,2),entries=len(rows),
+                 largest=[dict(label=b.get('label'),tag=b.get('tag'),date=b.get('date'),pct=round(v,2)) for v,b in top],
+                 evidence='Sum of the saved threat entries, kept within 0-100 (the in-game top bar displays the integer percentage).')
+        out['saved']=out['sum_of_entries']
+        if unread:
+            out['entries_without_number']=unread
+            out['evidence']=f'{unread} of {len(rows)} saved threat entries hold no readable number, so their sum and the percentage are unknown, not 0.'
+        return out
 
     @staticmethod
     def country_variables(c):
@@ -464,7 +615,7 @@ class Intelligence:
         convoy=c.block('convoys')
         convoy_items=blocks(child(convoy,'equipment'),'equipment')
         convoy_count=numbers_sum(x.get('amount') for x in convoy_items) if convoy_items else value(convoy,'amount')
-        return dict(manpower_free=pool.get('available') if pool else None, state_manpower=pool, manpower_ratio_raw=value(c.block('manpower'),'ratio'), fuel=value(fuel,'fuel'), max_fuel=value(fuel,'max_fuel'), fuel_capacity_pct=ratio(value(fuel,'fuel'),value(fuel,'max_fuel'),100), convoys=convoy_count, evidence='fuel_status, convoys/equipment and sum of controlled states/manpower_pool; absent values remain null')
+        return dict(manpower_free=pool.get('available') if pool else None, state_manpower=pool, manpower_ratio_raw=value(c.block('manpower'),'ratio'), fuel=value(fuel,'fuel'), max_fuel=value(fuel,'max_fuel'), fuel_capacity_pct=ratio(value(fuel,'fuel'),value(fuel,'max_fuel'),100), convoys=convoy_count, evidence='fuel_status, convoys/equipment and sum of controlled states/manpower_pool (a state counts for its saved state-level controller, else its owner; state_manpower.complete is false when a held state has no pool or a pool value is missing); absent values remain null')
 
     def focus(self,c):
         f = c.block('focus')
@@ -474,15 +625,20 @@ class Intelligence:
                 parts=item.bare()
                 completed.append(dict(country=parts[0],focus=parts[1]) if len(parts)==2 else dict(raw=item.raw(500)))
             else:completed.append(item)
-        out=dict(present=f is not None, current=value(f,'current'), progress_raw=value(f,'progress'), progress_days=value(f,'progress'), completed=completed,completed_count=len(completed), evidence='country/focus; progress is days of work done on the current focus; shared-focus completions preserve country and focus IDs')
+        out=dict(present=f is not None, current=value(f,'current'), progress_raw=value(f,'progress'), progress_days=value(f,'progress'), completed=completed,completed_count=len(completed), evidence='country/focus; progress is days of work done on the current focus (progress_raw and progress_days are the same saved number); shared-focus completions preserve country and focus IDs')
         game=getattr(self,'game',None)
-        if f is not None and out['current'] is None:
+        if f is not None and no_focus(out['current']):
             # NFocus.MAX_SAVED_FOCUS_PROGRESS: while no focus is selected, the game banks up to this many days for the next focus.
             cap=game.define_number('NFocus.MAX_SAVED_FOCUS_PROGRESS',10) if game is not None else 10
-            saved=number(out['progress_days']) or 0
-            out['saved_progress_days']=min(saved,cap);out['saved_progress_max_days']=cap
-            out['current_note']=(f'No focus is selected. The game saves focus progress while none is selected, up to {cap:g} days, and puts it into the next focus: '
-                                 f'{min(saved,cap):g} of {cap:g} days are saved now, so no time is lost until {cap:g} are saved. progress_days here is that saved progress.')
+            saved=number(out['progress_days'])
+            out['saved_progress_max_days']=cap
+            note=f'No focus is selected. The game saves focus progress while none is selected, up to {cap:g} days, and puts it into the next focus'
+            if saved is None:
+                # No progress value in the save: how much is banked is unknown, not 0 days.
+                out['current_note']=note+'. The save holds no progress value here, so how many days are saved now is unknown.'
+            else:
+                out['saved_progress_days']=min(saved,cap)
+                out['current_note']=note+f': {min(saved,cap):g} of {cap:g} days are saved now, so no time is lost until {cap:g} are saved. progress_days here is that saved progress.'
         elif isinstance(out['current'],str) and game is not None:
             out['current_name']=game.name(out['current']) or out['current']
             rec=game.index()['focus'].get(out['current'])
@@ -548,10 +704,12 @@ class Intelligence:
         """Hired advisors per slot and the candidates the country has recruited, with their saved price,
         traits and whether they can be hired now (available/allowed from the game files, PP from the save)."""
         from .actions import MAX_FAILED,MAX_UNKNOWN,WORD,_context,_listed,_requirements,_rule_text
-        from .triggers import combine_and
+        from .triggers import combine_and,evaluate
         gd=self.game;p=self.politics(c);pp=number(p['political_power']);ideas=set(p['ideas_and_spirits'])
         rows=self.advisor_rows().get(tag,[])
         out=dict(political_power=pp,hired=[],candidates={},candidates_total={})
+        # A character with two roles in one slot: the rows are told apart by the role's idea_token.
+        roles_in_slot=Counter((r['token'],r['slot']) for r in rows)
         app=self.appointed_advisors(c);hired_rows={id(r) for r in self.hired_advisor_rows(tag,c)}
         retired=app['retired'] if app else set()
         retired_ids=app.get('retired_ids',set()) if app else set()
@@ -571,16 +729,23 @@ class Intelligence:
             row=dict(key=r['token'],name=name or r['token'],slot=r['slot'],cost=cost)
             if f and r['cost'] is not None:row.update(base_cost=r['cost'],cost_factor=f)
             r=dict(r,cost=cost)
-            if r['traits']:row['traits']=[(gd.name(t) if gd is not None else None) or t for t in r['traits'][:4]]
+            if roles_in_slot[(r['token'],r['slot'])]>1:row['idea_token']=r['idea_token']
+            _listed(row,'traits',[(gd.name(t) if gd is not None else None) or t for t in r['traits']],4)
             if is_hired:
                 out['hired'].append(row);continue
             if is_retired:continue
             rec=chars.get(r['token']);adv=None
             if rec is not None:
-                adv=next((a for a in rec['block'].blocks('advisor') if a.get('slot')==r['slot']),None)
+                # The saved role's own definition (same idea_token); the first block of the slot only when none has that token.
+                in_slot=[a for a in rec['block'].blocks('advisor') if a.get('slot')==r['slot']]
+                adv=next((a for a in in_slot if a.get('idea_token')==r['idea_token']),in_slot[0] if in_slot else None)
             if ctx is None or adv is None:
                 row['ready']='unknown';row['unknown']=['definition not in the installed game files' if gd is not None else 'game files not found']
             else:
+                # visible decides whether the game lists the advisor at all, as for decisions and laws.
+                shown=evaluate(adv.block('visible'),ctx)
+                if shown is False:continue
+                if shown is None:row['visible']='unknown'
                 reqs=_requirements(adv.block('allowed'),ctx,keep_from=True)+_requirements(adv.block('available'),ctx,keep_from=True)
                 results=[x for _,x in reqs]
                 if r['cost'] is not None:results.append(None if pp is None else pp>=r['cost'])
@@ -590,22 +755,34 @@ class Intelligence:
                 failed=[_rule_text(e) for e,x in reqs if x is False]
                 if r['cost'] is not None and pp is not None and pp<r['cost']:failed.append(f'political power {round(pp,1)} < {r["cost"]}')
                 _listed(row,'failed',failed,MAX_FAILED)
-                _listed(row,'unknown',[_rule_text(e) for e,x in reqs if x is None],MAX_UNKNOWN)
+                unknown=[_rule_text(e) for e,x in reqs if x is None]
+                # An "unknown" always names what could not be checked, also when that is the political power itself.
+                if r['cost'] is not None and pp is None:unknown.append('political power not readable in the save')
+                _listed(row,'unknown',unknown,MAX_UNKNOWN)
             out['candidates'].setdefault(r['slot'],[]).append(row)
         order={'yes':0,'unknown':1,'no':2}
         for slot,items in out['candidates'].items():
             items.sort(key=lambda x:(order.get(x.get('ready'),1),x['cost'] if x['cost'] is not None else 1e9,x['key']))
             out['candidates_total'][slot]=len(items)
             out['candidates'][slot]=items[:limit]
+            # candidates.<slot> stays a plain list; a cut one is reported in the shape every cut list has.
+            if len(items)>limit:out.setdefault('candidates_cut',{})[slot]=dict(total=len(items),returned=limit,truncated=True)
         # Research & Production: designer ideas held now (their own category, not characters).
         if gd is not None:
-            held=[dict(key=i,name=gd.name(i) or i,category=gd.index()['idea'][i].get('category')) for i in sorted(ideas) if gd.index()['idea'].get(i,{}).get('category') in self.RP_CATEGORIES]
+            held=[dict(key=i,name=gd.name(i) or i,category=gd.index()['idea'][i].get('category')) for i in sorted(x for x in ideas if isinstance(x,str)) if gd.index()['idea'].get(i,{}).get('category') in self.RP_CATEGORIES]
             if held:out['research_and_production']=held
+            # Held sources whose advisor cost factor the save does not hold: the prices above leave them out.
+            unread=list(dict.fromkeys(x for mk in self.ADVISOR_COST_MODIFIERS.values() for x in lines_for(self,tag,c,mk,scale=1)[1]))
+            if unread:out['cost_factor_not_counted']=unread
             out['slots_in_menu']={k:gd.define_number(f'NCharacter.{d}') for k,d in (('political_advisor','POLITICAL_ADVISOR_SLOTS_IN_MENU'),('high_command','OFFICER_CORP_HIGH_COMMAND_SLOTS_IN_MENU')) if gd.define_number(f'NCharacter.{d}') is not None}
         if app is not None and rows:out['hired_count']=len(out['hired'])
         if not rows:out['note']='No recruited advisor of this country is in the save (character_manager), so hired advisors and candidates are unknown here, not none.'
         out['evidence']=('Characters from the save\'s character_manager (slot, price as political_power, traits); hired = listed in the country\'s characters/appointed_advisors. Retired characters are left out. '
-                         'ready checks allowed/available from common/characters (and history/general templates) and the saved political power; "unknown" must be read in game. '
+                         'ready checks visible/allowed/available from common/characters (and history/general templates) and the saved political power; "unknown" must be read in game. '
+                         'A candidate whose visible rule fails is left out; visible "unknown" means the game may not list the advisor. '
+                         'Prices are scaled by political_advisor_cost_factor and, for the three chiefs, army/navy/air_advisor_cost_factor; other cost modifiers and other slots are not applied. '
+                         'A character hired in one role can still be listed as a candidate for another role: whether the game allows both is not checked. '
+                         'candidates_total counts every candidate of a slot; candidates_cut names the slots whose list was cut to the limit. '
                          'Candidates the game would show only after an event or focus recruits them are not in the save yet.')
         return out
 
@@ -662,9 +839,9 @@ class Intelligence:
             pct=round(base*100,2)
         if pct==50:return None
         key='stability_good_modifier' if pct>50 else 'stability_bad_modifier'
-        scale=abs(pct-50)/50
+        scale=self.divided(abs(pct-50),50)
         block=gd.static_modifiers().get(key)
-        if block is None:return None
+        if block is None or scale is None:return None
         mods={k:v*scale for k,v in block.scalars().items() if number(v) is not None}
         return dict(static_modifier=key,stability_pct=pct,scale=round(scale,4),modifiers=mods,estimated=bool(est))
 
@@ -676,7 +853,7 @@ class Intelligence:
         out=dict(political_power=pp)
         if gd is None:
             out['note']='Game files not found: the daily gain cannot be computed.';return out
-        idx=gd.index();lines=[]
+        lines=[]
         def take(source,key,block,name=None,certain=True):
             if block is None:return
             for mk in self.PP_MODIFIERS:
@@ -686,12 +863,13 @@ class Intelligence:
                     if not certain:row['certain']=False
                     lines.append(row)
         base=gd.define_number('NPolitics.BASE_POLITICAL_POWER_INCREASE')
-        from .ingredients import held_sources,has_key
-        held,detected=held_sources(self,tag,c);unsettled=[]
+        from .ingredients import held_sources,has_key,unread_notes
+        held,detected=held_sources(self,tag,c);unsettled=unread_notes(self,tag,c,self.PP_MODIFIERS)
         for src in held:
             for mk in self.PP_MODIFIERS:
                 v=src['values'].get(mk)
-                if v:lines.append(dict(source=src['source'],key=src['key'],name=src['name'],modifier=mk,value=v))
+                # The same label the stability and war support lines give a held source (advisor_trait, country_leader_trait).
+                if v:lines.append(dict(source=src['source'].replace(' ','_'),key=src['key'],name=src['name'],modifier=mk,value=v))
                 if mk in src['unsettled']:unsettled.append(f"{src['name']} ({src['source']}: value not in the save)")
         for d in detected:
             if any(has_key(d['block'],mk) for mk in self.PP_MODIFIERS):unsettled.append(f"{d['name']} ({d['source']}: scales with progress the save does not hold)")
@@ -701,7 +879,7 @@ class Intelligence:
                 v=number(eff['modifiers'].get(mk))
                 if v:lines.append(dict(source='stability',key=eff['static_modifier'],name=f"Stability ({eff['stability_pct']} %)",modifier=mk,value=round(v,4)))
         focus=self.focus(c)
-        if focus['current']:
+        if focus['present'] and not no_focus(focus['current']):
             # Active focuses apply the gain_focus static modifier (-1.00 PP/day by default) while running.
             take('focus in progress','gain_focus',gd.static_modifiers().get('gain_focus'),name=gd.name(focus['current']) or focus['current'],certain=False)
         # A design team (military industrial organisation) on a running research costs
@@ -734,11 +912,19 @@ class Intelligence:
         gain=sum(l['value'] for l in lines if l['modifier']=='political_power_gain')
         factor=sum(l['value'] for l in lines if l['modifier']=='political_power_factor')
         cost=sum(l['value'] for l in lines if l['modifier']=='political_power_cost')
-        out['base']=base;out['lines']=lines[:max(limit,20)]
+        out['base']=base;cap=max(limit,20);out['lines']=lines
+        if len(lines)>cap:
+            # The estimate counts every line. When the list is cut the largest lines are kept and the rest
+            # is summed per modifier, so the rows shown plus lines_not_shown still give daily_estimate.
+            kept={id(l) for l in sorted(lines,key=lambda l:-abs(l['value']))[:cap]}
+            out['lines']=[l for l in lines if id(l) in kept];rest=Counter()
+            for l in lines:
+                if id(l) not in kept:rest[l['modifier']]+=l['value']
+            out.update(lines_total=len(lines),lines_returned=cap,lines_truncated=True,lines_not_shown={k:round(v,4) for k,v in rest.items()})
         if base is not None:out['daily_estimate']=round((base+gain)*(1+factor)-cost,3)
         out['formula']='(base + political_power_gain) x (1 + political_power_factor) - political_power_cost; costs are not scaled by the factor.'
         out['complete']=False
-        out['not_counted']=unsettled
+        out['not_counted']=list(dict.fromkeys(unsettled))   # a source with two unread values is named once
         out['sources_read']=self.SOURCES_READ+('stability (static modifier)','focus in progress','design teams on running research')
         out['evidence']='Base from NPolitics.BASE_POLITICAL_POWER_INCREASE; lines from common/ideas, common/country_leader, common/decisions and common/modifiers for what the save shows as held or running. Compare with the in-game Political Power tooltip; a gap is one of not_counted.'
         return out
@@ -754,6 +940,8 @@ class Intelligence:
             return dict(present=False,note='The save has no program_status for this country, so its special projects are unknown here, not none.')
         gd=self.game;defs=gd.index()['special_project'] if gd is not None else {}
         pool=child(child(ps,'project_pool'),'project')
+        # Without the pool block nothing says which projects the country has: counts of 0 would be a guess.
+        pool_saved=pool is not None
         m=getattr(self,'map',None)
         where={}
         for prog in ps.blocks('program'):
@@ -764,7 +952,6 @@ class Intelligence:
             else:where.setdefault(None,[]).append(fac)
         status={}
         for key,b in named_children(pool):
-            st=b.block('progress');proto=child(st,'prototype_state')
             status[key]='completed' if b.get('completed')=='yes' else ('in_progress' if b.get('start')=='yes' or key in where else 'not_started')
         ctx=_context(self,tag,c) if gd is not None else None
         rows=[]
@@ -800,12 +987,20 @@ class Intelligence:
         rows.sort(key=lambda r:(order[r['status']],start.get(r.get('can_start'),3),r['key']))
         counts={k:sum(1 for r in rows if r['status']==k) for k in order}
         # Per specialization: not_started corresponds to the in-game "Available Projects" column.
-        spec={}
+        spec={};judged=Counter()
         for r in rows:
-            sp=spec.setdefault(r.get('specialization') or 'unknown',dict(total=0,not_started=0,in_progress=0,completed=0,can_start_now=0))
+            name=r.get('specialization') or 'unknown'
+            sp=spec.setdefault(name,dict(total=0,not_started=0,in_progress=0,completed=0,can_start_now=0))
             sp['total']+=1;sp[r['status']]+=1
             if r.get('can_start')=='yes':sp['can_start_now']+=1
-        out=dict(counts=counts,by_specialization=spec,projects=dict(items=rows[:limit],total=len(rows),returned=min(limit,len(rows)),truncated=len(rows)>limit))
+            if 'can_start' in r:judged[name]+=1
+        for name,sp in spec.items():
+            # can_start exists only for projects the installed game defines. Where none of the waiting
+            # projects was judged the count is unknown and left out; where some were, the rest is counted.
+            if sp['not_started'] and not judged[name]:del sp['can_start_now']
+            elif judged[name]<sp['not_started']:sp['can_start_not_evaluated']=sp['not_started']-judged[name]
+        out=dict(counts=counts if pool_saved else None,by_specialization=spec,projects=dict(items=rows[:limit],total=len(rows),returned=min(limit,len(rows)),truncated=len(rows)>limit))
+        if not pool_saved:out['note']='The save has program_status but no project_pool/project block for this country, so which projects it has is unknown here, not none.'
         if where.get(None):out['idle_facilities']=where[None]
         bt=ps.block('breakthrough')
         if bt is not None:
@@ -817,12 +1012,17 @@ class Intelligence:
             out['project_resources']={k:number(v) for k,v in res.scalars().items() if number(v) is not None}
             out['project_resources_note']=('Resources the running projects use now (the facility card\'s "Resource usage"; e.g. steel), '
                                            'not a stockpile. For what the country has, use hoi4_get_resources.')
-        if gd is not None:
+        if gd is not None and pool_saved:
             absent=sorted(set(defs)-{k for k,_ in named_children(pool)})
             if absent:out['not_in_pool']=dict(total=len(absent),items=absent[:5],note='Defined in the game but not in this country\'s project pool (usually DLC or allowed not met).')
+        # The sentence about can_start is only true when the game files were there to judge with.
+        can_start_text=('can_start checks parent projects, allowed and the country part of available; it does not check breakthrough points, resources or a free facility. '
+                        'by_specialization.can_start_now counts the projects judged yes (can_start_not_evaluated = waiting projects the installed game does not define). ' if ctx is not None else
+                        'can_start and can_start_now need the installed game files and are left out (unknown, not zero). ')
         out['evidence']=('country/program_status: project_pool (start, completed, prototype progress), program (facility building and province per project), breakthrough; '
-                         'definitions and country names from common/special_projects/projects. progress_pct is the saved prototype project_progress. '
-                         'can_start checks parent projects, allowed and the country part of available; it does not check breakthrough points, resources or a free facility. '
+                         'definitions and country names from common/special_projects/projects. progress_pct is the saved prototype project_progress, passed on as saved '
+                         '(whether the save holds 0-1 or 0-100 is not verified; compare with the facility card). '
+                         +can_start_text+
                          'breakthrough_points = breakthrough_raw / 10000; a project\'s breakthrough_cost is in those points.')
         return out
 
@@ -832,8 +1032,17 @@ class Intelligence:
         v=self.country_variables(c)
         if v is None:return dict(present=False,note='The save has no variables block for this country.')
         items=sorted((k,x) for k,x in v.items() if '^' not in k)
-        return dict(items=dict(items[:limit]),total=len(items),returned=min(limit,len(items)),truncated=len(items)>limit,
-                    evidence='country/variables; names are the game\'s own script variables. Find what reads one with hoi4_lookup_game_data (kind scripted_trigger or scripted_effect).')
+        # What the list leaves out is counted, so total is not read as every saved entry.
+        saved=[e for e in c.block('variables').entries() if e.key]
+        arrays=sum(1 for e in saved if '^' in e.key)
+        out=dict(items=dict(items[:limit]),total=len(items),returned=min(limit,len(items)),truncated=len(items)>limit,
+                 array_elements_omitted=arrays or None,non_numeric_omitted=(len(saved)-arrays-sum(1 for k in v if '^' not in k)) or None,
+                 evidence='country/variables; names are the game\'s own script variables, in alphabetical order. total counts the numeric variables only: array elements (name^index) and '
+                          'non-numeric values are left out and counted in array_elements_omitted and non_numeric_omitted. Find what reads one with hoi4_lookup_game_data(query=<variable name>, match="text"); kind="scripted_trigger" or "scripted_effect" narrows it. Without match="text" only definition names are searched.')
+        if out['truncated'] or arrays or out['non_numeric_omitted']:
+            # limit stops at 200 and this section has no filter, so the raw block is the way to the rest.
+            out['more']='For a variable that is not listed, use hoi4_search_save(section="variables", query="<name>") or page the raw block with hoi4_inspect_country_section(section="variables").'
+        return out
 
     def relation_index(self):
         """Puppet pairs and war relations of every country, read once per save.
@@ -869,7 +1078,13 @@ class Intelligence:
         self._relation_index=(puppets,wars)
         return self._relation_index
 
-    def diplomacy(self,tag,c):
+    def diplomacy(self,tag,c,limit=None):
+        """Subjects, overlords, war relations, wargoals, faction and guarantees of one country.
+
+        Without `limit` every subject and overlord row comes back in full, for the callers that
+        walk them all. With `limit` (the country-details section) the two lists are cut to it,
+        marked with <list>_total/_returned/_truncated, and the constant autonomy legends are
+        stated once for the section instead of once per subject."""
         puppets,saved_wars=self.relation_index()
         # Copies: callers add their own keys to these rows.
         pairs=[dict(p) for p in puppets.values() if tag in (p['overlord'],p['subject'])]
@@ -884,7 +1099,26 @@ class Intelligence:
                 seen.add(key)
                 wars.append(keyed('opponent',other if own else (b if a==tag else a),w.scalars()))
         for p in pairs:p['name']=self.country_name(p['subject'] if p['overlord']==tag else p['overlord'])
-        return dict(subjects=[p for p in pairs if p['overlord']==tag],overlords=[p for p in pairs if p['subject']==tag],war_relations=wars,wargoals=self.country_wargoals(tag,c),active_justifications=[p.scalars() for p in blocks(c.block('diplomacy'),'timed_wargoal')],evidence='puppet and war_relation records under diplomacy/active_relations of every country (a relation is saved once, by the overlord or by the country listed first) plus direct/root diplomacy; bilateral war relations are not grouped wars',faction=self.faction_of(tag),in_faction=self.faction_of(tag) is not None,guarantees=self.guarantees(tag))
+        faction=self.faction_of(tag) if limit is None else self.faction_of(tag,limit)
+        out=dict(subjects=[p for p in pairs if p['overlord']==tag],overlords=[p for p in pairs if p['subject']==tag],war_relations=wars,wargoals=self.country_wargoals(tag,c),active_justifications=[p.scalars() for p in blocks(c.block('diplomacy'),'timed_wargoal')] if c.block('diplomacy') is not None else None,layout_present=c.block('diplomacy') is not None,evidence='puppet and war_relation records under diplomacy/active_relations of every country (a relation is saved once, by the overlord or by the country listed first) plus direct/root diplomacy; bilateral war relations are not grouped wars',faction=faction,in_faction=faction is not None,guarantees=self.guarantees(tag))
+        if limit is None:return out
+        legends={}
+        for key in ('subjects','overlords'):
+            rows=out[key]
+            for p in rows:
+                auto=p.get('autonomy')
+                if isinstance(auto,dict):
+                    for k in ('note','effects_note'):
+                        if k in auto:legends.setdefault('autonomy_'+k,auto[k])
+                    # A new dict on the row's copy: the relation index keeps the full record for hoi4_get_subjects.
+                    p['autonomy']={k:v for k,v in auto.items() if k not in ('note','effects_note')}
+            if len(rows)>limit:
+                out[key]=rows[:limit];out.update({key+'_total':len(rows),key+'_returned':limit,key+'_truncated':True})
+        out.update(legends)
+        out['evidence']+=('. subjects and overlords follow limit (subjects_total / overlords_total when rows were cut; hoi4_get_subjects lists the subjects with their strength). '
+                          'autonomy_note and autonomy_effects_note explain the autonomy fields of every row. faction.leader is the first saved member of the faction block; '
+                          'faction.members shows at least 15 members and follows limit above that (members_total when cut)')
+        return out
 
     def mio_name(self,key):
         """In-game name of a military industrial organisation: its key, or the key without _organization."""
@@ -898,14 +1132,18 @@ class Intelligence:
         # A text can hold references to other localisation keys ($key$).
         return re.sub(r'\$([A-Za-z0-9_.\-]+)\$',lambda m:gd.name(m.group(1)) or m.group(0),text)
 
-    def faction_of(self,tag):
+    def faction_of(self,tag,limit=15):
         """The faction the country is in, as the save holds it: name as in hoi4_get_world_overview,
-        leader (the first member), ideology and members. None when it is in no faction."""
+        leader (the first saved member; no leader key is read), ideology and members. At least 15
+        members are listed, more when `limit` is higher; a cut is marked. None when it is in no faction."""
         for b in self.root.blocks('faction')+blocks(self.root.block('factions'),'faction'):
             members=[str(x) for x in bare(b.block('members'))]
             if tag in members:
-                return dict(name=faction_label(b),leader=members[0],leader_name=self.country_name(members[0]),ideology=b.get('ideology'),
-                            members_count=len(members),members=[dict(tag=m,name=self.country_name(m)) for m in members[:15]])
+                cap=max(limit,15)
+                out=dict(name=faction_label(b),leader=members[0],leader_name=self.country_name(members[0]),leader_basis='first saved member',ideology=b.get('ideology'),
+                         members_count=len(members),members=[dict(tag=m,name=self.country_name(m)) for m in members[:cap]])
+                if len(members)>cap:out.update(members_total=len(members),members_returned=cap,members_truncated=True)
+                return out
         return None
 
     def guarantees(self,tag):
@@ -939,11 +1177,15 @@ class Intelligence:
             row=dict(tag=other,name=self.country_name(other),their_opinion_of_us=theirs,our_opinion_of_them=ours)
             if rel is not None:
                 mods=[dict(modifier=o.get('modifier'),value=number(o.get('value'))) for o in rel.blocks('opinion') if o.get('modifier')]
+                # The five that move the opinion most, not the first five saved; a stable sort keeps saved order among equals.
+                mods.sort(key=lambda x:-abs(x['value'] or 0))
                 if mods:row['their_modifiers']=mods[:5]
+                if len(mods)>5:row.update(their_modifiers_total=len(mods),their_modifiers_returned=5,their_modifiers_truncated=True)
             rows.append(row)
         dip=self.diplomacy(tag,c);key={p['overlord'] for p in dip['overlords']}|{p['subject'] for p in dip['subjects']}|set(self.allies_of(tag))
         rows.sort(key=lambda r:(r['tag'] not in key,-max(abs(r['their_opinion_of_us'] or 0),abs(r['our_opinion_of_them'] or 0))))
-        return dict(items=rows[:limit],total=len(rows),evidence='diplomacy/active_relations/<country>/cached_sum of each side; their_modifiers = the saved opinion modifiers (improve_relation and others)')
+        return dict(**bounded(rows,limit),evidence='diplomacy/active_relations/<country>/cached_sum of each side; rows: overlord, subjects and faction members first, then the strongest opinions. '
+                    'their_modifiers = the saved opinion modifiers (improve_relation and others), the five largest by absolute value, with their_modifiers_total when more are saved')
 
     def research(self,c,limit):
         technology=c.block('technology')
@@ -962,7 +1204,11 @@ class Intelligence:
         for b in blocks(units,'division'):
             tid=identifier(b.block('division_template_id'))
             divisions.append(dict(name=b.get('name'),id=identifier(b),template_id=tid,template_name=templates.get(tid,{}).get('name'),location=b.get('location'),strength_raw=b.get('strength'),organisation_raw=b.get('organisation',b.get('organization'))))
-        counts=Counter(str(x['template_id']) for x in divisions)
+        # A division without a template reference is counted apart: str(None) would read as a template id.
+        counts=Counter(str(x['template_id']) for x in divisions if x['template_id'] is not None)
+        untemplated=sum(1 for x in divisions if x['template_id'] is None)
+        # The same count by what the player sees: the template's saved name.
+        by_name=Counter(x['template_name'] or (f"template {x['template_id']} (not in the save's template list)" if x['template_id'] is not None else 'no template reference') for x in divisions)
         dep=c.block('deployment')
         training=[]
         for conveyor in blocks(dep,'military_deployment_conveyor'):
@@ -971,7 +1217,7 @@ class Intelligence:
         modifiers=child(dep,'unit_modifiers')
         doctrine_ids=[x for x in modifiers.values('id') if not isinstance(x,Block)] if modifiers is not None else []
         doctrine_ids.extend(b.get('id') for _,b in named_children(modifiers) if b.get('id') is not None)
-        out=dict(layout_present=units is not None,total_fielded_divisions=len(divisions) if units is not None else None,fielded_by_template_id=dict(counts),unresolved_template_ids=sorted({str(x['template_id']) for x in divisions if x['template_id'] not in templates}),divisions=bounded(divisions,limit),divisions_in_training=bounded(training,limit),saved_doctrine_modifier_ids=doctrine_ids,evidence='country/units/division; all direct division blocks counted even when a template reference is missing; deployment/unit_modifiers IDs retained where present; commanders (when character_manager is in the save) lists field marshals and generals with assigned_to from theatres')
+        out=dict(layout_present=units is not None,total_fielded_divisions=len(divisions) if units is not None else None,fielded_by_template_id=dict(counts),fielded_by_template_name=dict(by_name.most_common()),divisions_without_template=untemplated or None,unresolved_template_ids=sorted({str(x['template_id']) for x in divisions if x['template_id'] is not None and x['template_id'] not in templates}),divisions=bounded(divisions,limit),divisions_in_training=bounded(training,limit),saved_doctrine_modifier_ids=doctrine_ids,evidence='country/units/division; all direct division blocks counted even when a template reference is missing (divisions_without_template; they are in total_fielded_divisions and under "no template reference" in fielded_by_template_name, not in fielded_by_template_id); fielded_by_template_name counts the same divisions by the template\'s saved name; deployment/unit_modifiers IDs retained where present; commanders (when character_manager is in the save) lists field marshals and generals with assigned_to from theatres, each list cut to limit with <list>_total/_returned/_truncated when rows were left out')
         if tag is not None:
             ul=self.unit_leaders(tag,c)
             if ul is not None:
@@ -988,8 +1234,8 @@ class Intelligence:
                 fms=sorted([r for r in active if r['role']=='field_marshal'],key=lambda r:(not r['assigned'],-(r['skill'] or 0),r['name'] or ''))
                 gens=sorted([r for r in active if r['role']=='corps_commander'],key=lambda r:(not r['assigned'],-(r['skill'] or 0),r['name'] or ''))
                 cmd=dict(assigned_count=sum(1 for r in active if r['assigned']),unassigned_count=sum(1 for r in active if not r['assigned']),field_marshals=[fmt(r) for r in fms[:limit]],generals=[fmt(r) for r in gens[:limit]],generals_total=len(gens))
-                if len(fms)>limit:cmd['field_marshals_total']=len(fms)
-                if len(gens)>limit:cmd['generals_truncated']=True
+                if len(fms)>limit:cmd.update(field_marshals_total=len(fms),field_marshals_returned=limit,field_marshals_truncated=True)
+                if len(gens)>limit:cmd.update(generals_returned=limit,generals_truncated=True)
                 if hidden:cmd['hidden_or_unavailable_count']=len(hidden)
                 cmd['note']='assigned_to names the army or army group commanded now; assigned false means the officer is in the pool and leads no army.'
                 out['commanders']=cmd
@@ -1009,6 +1255,12 @@ class Intelligence:
         visit(c)
         templates=self.templates()
         out=dict(**bounded([templates[tid] for tid in found if tid in templates],limit), unresolved_ids=[x for x in found if x not in templates], scope='templates referenced by this country; unreferenced available templates may not be represented')
+        # How many of the country's fielded divisions use each template (0 = referenced only by training or garrison orders).
+        # Without a units block the count is unknown and left out.
+        if c.block('units') is not None:
+            fielded=Counter(identifier(d.block('division_template_id')) for d in blocks(c.block('units'),'division') if d.block('division_template_id') is not None)
+            out['items']=[dict(row,fielded_divisions=fielded.get(row['id'],0)) for row in out['items']]
+        if any('combat_width' in t for t in out['items']):out['combat_width_note']=self.COMBAT_WIDTH_NOTE
         limits=self.game.template_designer_limits() if getattr(self,'game',None) is not None else None
         if limits:
             limits=dict(limits)
@@ -1020,17 +1272,24 @@ class Intelligence:
     def extra_battalion_row(self,c):
         """Whether this country has the designer's extra battalion row: the milestone of one track of its land
         grand doctrine (Superior Firepower: Artillery & Combat Support), reached when that track's subdoctrine
-        has every reward. The save's <track>_milestone_var (set by the milestone) is shown as evidence."""
+        has every reward. `reached` is left out when the save holds no doctrine record for the country."""
         if self.game is None or not self.game.battalion_row_milestones():return None
         doc=self.doctrines(c,spirits=False)
+        # Without a doctrine record the doctrines are pieced together from unit modifiers, which can
+        # miss a grand doctrine or a subdoctrine: an absent one is then unknown, not "not chosen".
+        no_record=doc.get('layout_present') is False
+        UNKNOWN='The save holds no doctrine record for this country, so whether the extra battalion row is reached is unknown here; check the doctrine screen in game.'
         land=next((f for f in doc.get('folders') or [] if f.get('folder')=='land'),None)
         if land is None:
+            if no_record:return dict(note=UNKNOWN)
             return dict(reached=False,note='No land grand doctrine is chosen; the extra row comes with one track milestone of a land grand doctrine (extra_battalion_row_sources).')
         track=next((t for t in land.get('tracks') or [] if t.get('milestone_adds_battalion_row')),None)
         if track is None:
+            if no_record:return dict(grand_doctrine=land.get('grand_doctrine'),note=UNKNOWN)
             return dict(grand_doctrine=land.get('grand_doctrine'),note='This grand doctrine has no milestone that adds a battalion row in the installed game files.')
         out=dict(grand_doctrine=land.get('grand_doctrine'),track=track.get('track'),subdoctrine=track.get('subdoctrine'),rewards=track.get('rewards'))
         if 'milestone_reached' in track:out['reached']=track['milestone_reached']
+        elif no_record:out['note']=UNKNOWN
         elif not track.get('subdoctrine'):out.update(reached=False,note='No subdoctrine is chosen in this track; the milestone needs all its rewards.')
         if track.get('next_reward') and not out.get('reached'):out['next_reward']={k:v for k,v in track['next_reward'].items() if k!='effects'}
         return out
@@ -1111,7 +1370,13 @@ class Intelligence:
                             aboard=wings.get(deck[0],[]);planes=numbers_sum([w['planes'] for w in aboard]) if aboard else 0
                             row.update(hangar_capacity=deck[1]['capacity'],planes_aboard=planes,wings=aboard)
                             if planes==0:row['empty']=True;deck_totals['empty']+=1
-                            if planes is not None:deck_totals['planes']+=planes
+                            # A wing without a saved count makes the carrier's total unknown; the wings that
+                            # do have one are still counted, apart, so they do not vanish from the summary.
+                            known=finite(sum(w['planes'] for w in aboard if w['planes'] is not None)) or 0
+                            deck_totals['planes']+=known
+                            if planes is None:
+                                row.update(planes_aboard_observed=known,wings_without_count=sum(1 for w in aboard if w['planes'] is None))
+                                deck_totals['unknown_planes']+=1
                             if deck[1]['capacity'] is not None:deck_totals['capacity']+=deck[1]['capacity']
                         carriers.append(row)
                 mission=task.block('mission')
@@ -1139,40 +1404,71 @@ class Intelligence:
             fleets.append(dict(name=fleet.get('name'),task_forces=bounded(taskforces,limit)))
         # Ships in a province without a known strategic region are counted apart, not in a row of the list.
         no_region=by_region.pop(None,0);regions=by_region.most_common()
-        return dict(layout_present=units is not None,task_forces_total=sum(missions.values()) if units is not None else None,task_forces_by_mission=dict(missions.most_common()),task_forces_in_port=placed['port'] if units is not None else None,task_forces_at_sea=placed['sea'] if units is not None else None,total_ships=sum(types.values()) if units is not None else None,by_type=dict(types),by_class=dict(classes),carrier_summary=dict(carriers=deck_totals['carriers'],hangar_capacity=deck_totals['capacity'],planes_aboard=deck_totals['planes'],empty_carriers=deck_totals['empty'],carriers_without_air_group_record=deck_totals['without_deck_record']) if deck_totals['carriers'] else None,ships_by_region=[dict(region=k,ships=v) for k,v in regions[:15]],ships_by_region_total=len(regions) if len(regions)>15 else None,ships_by_region_truncated=True if len(regions)>15 else None,ships_without_region=no_region or None,fleets=bounded(fleets,limit),unresolved_equipment_references=unresolved,evidence='units/fleet/task_force/ship; location is the task force\'s saved province as "port: <state>" or "sea: <strategic region>" (a raw number when the game map is unavailable); ships_by_region sums ships per strategic region of that province (the 15 regions with most ships, with ships_by_region_total when more exist; ships_without_region counts ships whose province has no known region); mission codes and range retained raw; screening ratio is composition, not combat effectiveness. engagement_rule = the game\'s name for engagement_rule_code (0 Do Not Engage to 4 Always Engage). automatic_split_off = the task force may send damaged ships off to repair (saved repair_split); repair_priority_code = the saved repair_mode as a raw number, its in-game label (never/low/medium/high) is not verified; detached_activity (repairing, refitting, reinforcing) with detached_from marks a task force split off from another, detached_task_forces the ones split off from this one. carriers: each carrier with hangar_capacity and planes_aboard from its deck record in strategic_air and the wings stationed on it (empty true = a deck with no planes; air_group_in_save false = the save has no deck record for the ship, so its planes are unknown, not zero); carrier_summary sums them for the country')
+        # Port or sea is read off the game map. Without the map no task force can be placed, and
+        # "0 in port, 0 at sea" would be a guess: both counts are left out and all are counted as unknown.
+        m=getattr(self,'map',None);mapped=m is not None and m.available
+        placement=dict(task_forces_in_port=placed['port'] if units is not None and mapped else None,task_forces_at_sea=placed['sea'] if units is not None and mapped else None,
+                       task_forces_location_unknown=(placed['unknown'] or None) if units is not None else None,
+                       location_note='The game map was not read (game folder not found, or its map files are missing or unreadable), so no task force could be placed in port or at sea; location is the saved province number.' if units is not None and not mapped and placed['unknown'] else None)
+        # With a wing count missing the plane total is unknown: the known planes are given as observed, with the number of carriers they leave open.
+        partial=deck_totals['unknown_planes']
+        return dict(layout_present=units is not None,task_forces_total=sum(missions.values()) if units is not None else None,task_forces_by_mission=dict(missions.most_common()),**placement,total_ships=sum(types.values()) if units is not None else None,by_type=dict(types),by_class=dict(classes),carrier_summary=dict(carriers=deck_totals['carriers'],hangar_capacity=deck_totals['capacity'],planes_aboard=None if partial else deck_totals['planes'],planes_aboard_observed=deck_totals['planes'] if partial else None,carriers_with_unknown_planes=partial or None,empty_carriers=deck_totals['empty'],carriers_without_air_group_record=deck_totals['without_deck_record']) if deck_totals['carriers'] else None,ships_by_region=[dict(region=k,ships=v) for k,v in regions[:15]],ships_by_region_total=len(regions) if len(regions)>15 else None,ships_by_region_truncated=True if len(regions)>15 else None,ships_without_region=no_region or None,fleets=bounded(fleets,limit),unresolved_equipment_references=unresolved,evidence='units/fleet/task_force/ship; location is the task force\'s saved province as "port: <state>" or "sea: <strategic region>" (a raw number when the game map is unavailable); task_forces_in_port + task_forces_at_sea + task_forces_location_unknown = task_forces_total (the first two are left out, not 0, when the map could not place any task force); ships_by_region sums ships per strategic region of that province (the 15 regions with most ships, with ships_by_region_total when more exist; ships_without_region counts ships whose province has no known region); mission codes and range retained raw; screening ratio is composition, not combat effectiveness (capitals = battleship, battle_cruiser, heavy_cruiser, carrier; screens = destroyer, light_cruiser; a ship with any other saved definition counts as neither). engagement_rule = the game\'s name for engagement_rule_code (0 Do Not Engage to 4 Always Engage). automatic_split_off = the task force may send damaged ships off to repair (saved repair_split); repair_priority_code = the saved repair_mode as a raw number, its in-game label (never/low/medium/high) is not verified; detached_activity (repairing, refitting, reinforcing) with detached_from marks a task force split off from another, detached_task_forces the ones split off from this one. carriers: each carrier with hangar_capacity and planes_aboard from its deck record in strategic_air and the wings stationed on it (empty true = a deck with no planes; air_group_in_save false = the save has no deck record for the ship, so its planes are unknown, not zero; a wing without a saved count leaves planes_aboard out and gives planes_aboard_observed, the planes of the wings that have one); carrier_summary sums them for the country: planes_aboard is left out when any carrier has such a wing, with planes_aboard_observed and carriers_with_unknown_planes instead')
 
     def mission_name(self,code):
         names=self.game.naval_mission_names() if self.game is not None else []
         return names[code] if isinstance(code,int) and 0<=code<len(names) else None
 
     def region_ids(self,query):
-        # Strategic regions by id or (fuzzy) name; comma-separated queries allowed.
+        # Strategic regions by id or name; comma-separated queries allowed.
+        return self.region_matches(query)[0]
+
+    def region_matches(self,query):
+        """Saved strategic regions for a comma list of ids and names: (ids, not_found, read_as, closest).
+
+        A name matches every region whose label contains it. A different sea is never answered in
+        its place: a term without a match goes to not_found, and closest names the most similar
+        saved regions for it so the caller can ask again. The one reading that is widened is a
+        trailing "Sea"/"Ocean" or a leading "the" ("Mediterranean Sea" -> every Mediterranean
+        region); it is reported in read_as."""
         from difflib import SequenceMatcher
         regions=[self.state_id(k) for k,_ in named_children(self.root.block('region'))]
-        out=[]
+        names={r:str(self.region_label(r)) for r in regions};labels={r:n.lower() for r,n in names.items()}
+        out=[];not_found=[];read_as=[];closest={}
         for q in [x.strip() for x in str(query).split(',') if x.strip()]:
             # A number is a region id and nothing else: it never matches part of another id or name.
             if re.fullmatch('[0-9]+',q):
-                if int(q) in regions and int(q) not in out:out.append(int(q))
+                if int(q) not in regions:not_found.append(q)
+                elif int(q) not in out:out.append(int(q))
                 continue
-            ql=q.lower();labels={r:str(self.region_label(r)).lower() for r in regions}
+            ql=q.lower()
             hit=[r for r,l in labels.items() if ql in l]
             if not hit:
-                best=max(regions,key=lambda r:SequenceMatcher(None,ql,labels[r]).ratio(),default=None)
-                hit=[best] if best is not None and SequenceMatcher(None,ql,labels[best]).ratio()>=0.6 else []
+                stem=re.sub(r'^the\s+|\s+(sea|ocean)$','',ql).strip()
+                # A short stem ("red") would match inside unrelated names.
+                if stem!=ql and len(stem)>=5:
+                    hit=[r for r,l in labels.items() if stem in l]
+                    if hit:read_as.append(dict(asked=q,read_as=stem,regions=[names[r] for r in hit]))
+            if not hit:
+                not_found.append(q)
+                scored=sorted(((SequenceMatcher(None,ql,l).ratio(),names[r]) for r,l in labels.items()),reverse=True)
+                near=[n for sc,n in scored[:3] if sc>=0.6]
+                if near:closest[q]=near
             out.extend(h for h in hit if h not in out)
-        return out
+        return out,not_found,read_as,closest
 
     def military_access_from(self,tag):
-        """Tags that grant military access to `tag` in saved active_relations."""
+        """Tags that grant military access to `tag` in saved active_relations.
+
+        A military_access record is read as: `first` has access to the territory of `second`.
+        That direction is an assumption; it has not been checked against a real save with
+        one-sided access."""
         cache=self.__dict__.setdefault('_military_access',None)
         if cache is None:
             cache={}
             for _,cb in named_children(self.root.block('countries')):
-                if not isinstance(cb,Block):continue
                 ar=child(cb.block('diplomacy'),'active_relations')
                 for _,rb in named_children(ar):
-                    ma=rb.block('military_access') if isinstance(rb,Block) else None
+                    ma=rb.block('military_access')
                     if ma is None:continue
                     first,second=ma.get('first'),ma.get('second')
                     if isinstance(first,str) and isinstance(second,str):
@@ -1294,9 +1590,9 @@ class Intelligence:
     def sea_control(self,tag,region='',limit=12):
         # Naval dominance per strategic region (save root `region/<id>/dominance`), with
         # the active-mission air balance of every country in the same region.
-        enemies=self.enemies_of(tag);allies=self.allies_of(tag)
+        enemies=self.enemies_of(tag);allies=self.own_side(tag)
         side=lambda t:'own' if t==tag else 'allied' if t in allies else 'enemy' if t in enemies else 'neutral'
-        wanted=self.region_ids(region) if region else None
+        wanted,not_found,read_as,closest=self.region_matches(region) if region else (None,[],[],{})
         air=self.air_balance(tag,regions=set(wanted) if wanted else None,all_regions=True)
         air_by={a['id']:a for a in air}
         straits=self.strait_statuses(tag)
@@ -1340,8 +1636,12 @@ class Intelligence:
             if r_straits:row['straits']=r_straits
             rows.append(row)
         rows.sort(key=lambda r:(-(r['naval']['dominance_share_by_side_pct'].get('enemy',0)),r['naval']['dominance_share_by_side_pct'].get('own',0)))
-        out=dict(tag=tag,layout_present=saved_regions is not None,regions=rows[:limit],total=len(rows),evidence='Naval dominance: save region/<id>/dominance. control_ratio_pct = the saved individual_ratio, the "control ratio" in the in-game tooltip (values can sum above 100). dominance = current points (rising toward target); dominance_share_by_side_pct is each side\'s share of the summed current points (computed; dominance_unknown_for lists countries without saved points). Values the save does not hold are left out, never shown as 0. leader: highest positive control ratio, else most points. countries: the six highest plus the player\'s own row (countries_total when more exist). Air: active-mission effective air superiority of every country with wings there. Sides relative to the player: own/allied (faction)/enemy (at war)/neutral. straits/closed_straits report adjacency_rules.txt straits and canals evaluated from saved province controllers.')
-        if closed_straits:out['closed_straits']=closed_straits
+        cut=len(rows)>limit
+        # Without a region block nothing is known about any sea: no empty list, which would say no region is contested.
+        out=dict(tag=tag,layout_present=saved_regions is not None,regions=rows[:limit] if saved_regions is not None else None,total=len(rows) if saved_regions is not None else None,returned=limit if cut else None,truncated=True if cut else None,
+                 not_found=not_found or None,read_as=read_as or None,closest_saved_regions=closest,evidence='regions: the regions asked for, or without region those where the player, an ally or an enemy holds dominance, ordered by the enemy\'s share of dominance (highest first, then the player\'s lowest); total counts them all and returned/truncated say when limit cut the list (raise limit up to 30 or name a region). not_found: terms of region that match no saved region (closest_saved_regions names similar saved regions; another sea is never answered in its place); read_as: a term that was widened. Naval dominance: save region/<id>/dominance. control_ratio_pct = the saved individual_ratio, the "control ratio" in the in-game tooltip (values can sum above 100). dominance = current points (rising toward target); dominance_share_by_side_pct is each side\'s share of the summed current points (computed; dominance_unknown_for lists countries without saved points). Values the save does not hold are left out, never shown as 0. leader: highest positive control ratio, else most points. countries: the six highest plus the player\'s own row (countries_total when more exist). Air: active-mission effective air superiority of every country with wings there. Sides relative to the player: own/allied (faction members, subjects and overlord)/enemy (at war)/neutral. straits/closed_straits report adjacency_rules.txt straits and canals evaluated from saved province controllers; closed_straits is an empty list when every strait could be judged and none is closed to warships or convoys.')
+        # An empty list says that every strait could be judged and none is closed; with an unjudged strait the key stays out.
+        if closed_straits or (straits and all('unknown' not in (s['navy'],s['trade']) for s in straits)):out['closed_straits']=closed_straits
         if saved_regions is None:out['note']='This save has no naval dominance data (no root region block): sea control is unknown, not zero, and no region name can be matched.'
         return out
 
@@ -1378,7 +1678,13 @@ class Intelligence:
         b=self._states.get(str(sid))
         row=dict(id=sid,name=self.names.get(number(sid)))
         if b is None:return row
-        level=lambda key:number(value(child(b.block('buildings'),key),'level'))
+        buildings = b.block('buildings')
+        def level(key):
+            if buildings is None:
+                return None
+            if not buildings.values(key):
+                return 0
+            return number(value(buildings.block(key), 'level'))
         res=b.block('resistance');pool=b.block('manpower_pool')
         row.update(owner=b.get('owner'),controller=b.get('controller'),category=b.get('state_category'),mil=level('arms_factory'),civ=level('industrial_complex'),dock=level('dockyard'),infra=level('infrastructure'),manpower=number(value(pool,'total')),resistance=round(number(value(res,'resistance')),1) if number(value(res,'resistance')) is not None else None,compliance=round(number(value(res,'compliance')),1) if number(value(res,'compliance')) is not None else None)
         return row
@@ -1392,23 +1698,42 @@ class Intelligence:
                 if s.get('owner')==tag:del s['owner']
                 if s.get('controller')==me:del s['controller']
             states.sort(key=lambda s:-((s.get('mil') or 0)+(s.get('civ') or 0)+(s.get('dock') or 0)))
-            totals={k:sum(s.get(k) or 0 for s in states) for k in ('mil','civ','dock')}
+            totals = {k: (numbers_sum(s.get(k) for s in states) if states else 0)
+                      for k in ('mil','civ','dock')} if b.block('states') is not None else None
             # Garrison manpower per state (state_garrison_data: manpower_pool and army_manpower_need).
-            have=need=0;seen_g=False
+            have=need=0;seen_g=False;no_need=no_pool=0
             for _,g in named_children(b.block('state_garrison_data')):
                 seen_g=True
-                need+=number(g.get('army_manpower_need')) or 0
+                # An entry without a need or without a pool is unknown, not 0: it is counted, not summed.
+                if number(g.get('army_manpower_need')) is None:no_need+=1
+                else:need+=number(g.get('army_manpower_need'))
+                if g.block('manpower_pool') is None:no_pool+=1
                 for v in (g.block('manpower_pool').blocks('value') if g.block('manpower_pool') is not None else []):
                     have+=number(v.get('value')) or 0
-            row=dict(tag=tag,state_count=len(states),factories_in_states=totals,states=states,compliance_raw=b.get('compliance'),resistance_raw=b.get('resistance'),law=b.get('occupation_law',value(status,'default_law')),garrison_strength_ratio=b.get('strength_ratio'))
+            row=dict(tag=tag,state_count=len(states),factories_in_states=totals,states=bounded(states,limit),compliance_raw=b.get('compliance'),resistance_raw=b.get('resistance'),law=b.get('occupation_law',value(status,'default_law')),garrison_strength_ratio=b.get('strength_ratio'))
             if seen_g:row['garrison_manpower']=dict(in_garrison=int(have),needed=int(need))
+            # A state without a record or without a buildings block has unknown factories, and a garrison
+            # entry without a need or a pool an unknown figure: the sum it belongs to is then left out,
+            # what the other states hold is given as observed, and the entries missing are counted.
+            blind=sum(1 for s in states if any(s.get(k) is None for k in ('mil','civ','dock')))
+            if blind and totals is not None:
+                row['states_without_factory_data']=blind
+                # With no state readable there is nothing observed to sum.
+                if blind<len(states):row['factories_in_states_observed']={k:finite(sum(s.get(k) or 0 for s in states)) for k in ('mil','civ','dock')}
+            if seen_g and no_pool:row['garrison_manpower'].update(in_garrison=None,in_garrison_observed=int(have),states_without_pool=no_pool)
+            if seen_g and no_need:row['garrison_manpower'].update(needed=None,needed_observed=int(need),states_without_need=no_need)
             territories.append(row)
         tid=identifier(child(status,'division_template_id'))
         with_g=[t['garrison_manpower'] for t in territories if t.get('garrison_manpower')]
-        gm=dict(in_garrison=sum(x['in_garrison'] for x in with_g),needed=sum(x['needed'] for x in with_g),territories=len(with_g)) if with_g else None
+        gm=None
+        if with_g:
+            seen=lambda x,k:x[k] if x[k] is not None else x[k+'_observed']
+            open_g=sum(1 for x in with_g if x['in_garrison'] is None or x['needed'] is None)
+            gm=dict(in_garrison=numbers_sum(x['in_garrison'] for x in with_g),needed=numbers_sum(x['needed'] for x in with_g),territories=len(with_g))
+            if open_g:gm.update(in_garrison_observed=sum(seen(x,'in_garrison') for x in with_g),needed_observed=sum(seen(x,'needed') for x in with_g),territories_with_unknown_values=open_g)
         return dict(layout_present=status is not None,default_law=value(status,'default_law'),garrison_template_id=tid,garrison_template_name=templates.get(tid,{}).get('name'),
-                    garrison_template_note=None if tid is not None else 'the save names no garrison template: the game uses its default garrison',
-                    garrison_manpower_total=gm,territories=bounded(territories,limit),evidence='occupation_status plus each states/<id> block; mil/civ/dock/infra are building levels standing in the state, not your effective output from it. owner is shown only when it differs from the occupied tag (owner = you means annexed); controller only when it is not you. Names come from the installed game localisation (absent if not found). Compliance/resistance keep saved units; zero garrison ratio is preserved. garrison_manpower: in_garrison = manpower the garrisons hold now, needed = what they need at full strength (state_garrison_data), summed in garrison_manpower_total; this manpower is not in your free pool.')
+                    garrison_template_note=None if tid is not None or status is None else 'the save names no garrison template: the game uses its default garrison',
+                    garrison_manpower_total=gm,territories=bounded(territories,limit),evidence='occupation_status plus each states/<id> block; mil/civ/dock/infra are building levels standing in the state, not your effective output from it. owner is shown only when it differs from the occupied tag (owner = you means annexed); controller only when it is not you. Names come from the installed game localisation (absent if not found). Compliance/resistance keep saved units; zero garrison ratio is preserved. garrison_manpower: in_garrison = manpower the garrisons hold now, needed = what they need at full strength (state_garrison_data), summed in garrison_manpower_total; this manpower is not in your free pool. Unknown is not summed as 0: factories_in_states is left out when a listed state has no record or no buildings block (factories_in_states_observed sums the others, states_without_factory_data counts them), and in_garrison / needed are left out when a state entry has no pool / no army_manpower_need (in_garrison_observed, needed_observed, states_without_pool, states_without_need; territories_with_unknown_values in the total).')
 
     def provincial_buildings(self):
         """Building keys built per province (the game marks them with level_cap = { province_max }: supply_node, rail_way,
@@ -1420,12 +1745,35 @@ class Intelligence:
             return b.get('province_max') is not None or (cap is not None and cap.get('province_max') is not None)
         return {k for k,r in gd.index()['building'].items() if provincial(r['block'])}
 
+    @staticmethod
+    def divided(n,d):
+        """n / d, or None when n is no number or lies beyond float range (a damaged save can hold such a value):
+        the value is then unknown and the tool still answers."""
+        if number(n) is None:return None
+        try:return finite(n/d)
+        except ArithmeticError:return None
+
+    # The game's own building keys, used only when the installed game's building rules cannot be read.
+    PROVINCE_BUILDINGS=frozenset(('supply_node','rail_way','naval_base','bunker','coastal_bunker'))
+    STATE_BUILDINGS=frozenset(('industrial_complex','arms_factory','dockyard','infrastructure','air_base','anti_air_building',
+                               'radar_station','synthetic_refinery','fuel_silo','rocket_site','nuclear_reactor'))
+
     def queue_location(self,row):
         """A construction-queue row's place: state (+ state_name) and, for a province building, province.
         The save's location is a province id for those (supply_node at 490 lies in Nord du Quebec, while
-        state 490 is Pastaza), so state is resolved from the map and stays absent when the map is missing."""
+        state 490 is Pastaza), so state is resolved from the map and stays absent when the map is missing.
+        Without the game's building rules only the game's own building keys are told apart; for any other
+        building the number stays under state with a note that it may be a province id."""
         loc=row.get('state');prov=self.provincial_buildings()
-        if prov is None or not isinstance(loc,int):return row
+        if not isinstance(loc,int):return row
+        if prov is None:
+            kind=row.get('type')
+            if kind in self.PROVINCE_BUILDINGS:
+                row['province']=loc;row.pop('state',None)
+                row['state_note']='province building: the state is unknown without the game map'
+            elif kind not in self.STATE_BUILDINGS:
+                row['state_note']='the game\'s building rules are not available: if this building is built per province, this number is a province id, not a state'
+            return row
         if row.get('type') in prov:
             row['province']=loc;row.pop('state',None)
             try:sid=self.require_map().state_of.get(loc)
@@ -1436,19 +1784,21 @@ class Intelligence:
         return row
 
     def factories_owned(self,tag,c):
-        """Factory buildings in the states the country owns, split by whether the state is a core. The game's "Owned"
-        counts all factories in core states and a share of those in owned non-core states, from the game files
+        """Factory buildings in the states the country owns and controls, split by whether the state is a core. The game's
+        "Owned" counts all factories in core states and a share of those in owned non-core states, from the game files
         (GameData.non_core_factory_rule): share = 1 - 0.75 (non_core_controller) + 0.65 x compliance (compliance_effect)
-        + 0.10 from compliance 40 (compliance_40); non-core shares are summed per factory kind and rounded down."""
+        + 0.10 from compliance 40 (compliance_40); non-core shares are summed per factory kind and rounded down.
+        Without that rule the share is unknown: panel_owned then holds no number for a kind with non-core factories,
+        only its bounds (owned_between). Owned states that another country controls are left out and listed apart."""
         cb=c.block('cores')
         if cb is None:return None
         cores={self.state_id(x) for x in bare(cb)}
         kinds=(('industrial_complex','civilian'),('arms_factory','military'),('dockyard','dockyards'))
-        total={v:0 for _,v in kinds};non_core={v:0 for _,v in kinds};occupied={v:0 for _,v in kinds};nc_states=[]
-        counted={v:0.0 for _,v in kinds};unknown={v:0 for _,v in kinds}
+        zero=lambda:{v:0 for _,v in kinds}
+        total=zero();non_core=zero();occupied=zero();lost=zero();nc_states=[]
+        counted={v:0.0 for _,v in kinds};unknown=zero()
         rule=self.game.non_core_factory_rule() if self.game is not None else None
         def share(comp):
-            if rule is None:return comp/100
             c01=comp/100
             return max(0.0,min(1.0,1+rule['base']+rule['per_compliance']*c01+sum(t['local_factories'] for t in rule['thresholds'] if comp>=t['threshold'])))
         for k,st in named_children(self.root.block('states')):
@@ -1463,43 +1813,64 @@ class Intelligence:
             for e in (st.block('buildings').entries() if st.block('buildings') is not None else []):
                 for key,label in kinds:
                     if e.key==key and isinstance(e.value,Block):here[label]=int(number(e.value.get('level')) or 0)
+            holder=st.get('controller')
+            if holder is not None and holder!=tag:
+                # Owned but held by another country: the owner gets nothing from these factories while it lasts.
+                for label,n in here.items():lost[label]+=n
+                continue
             for label,n in here.items():
                 total[label]+=n
                 if sid not in cores:non_core[label]+=n
             if sid not in cores and any(here.values()):
                 comp=number(value(st.block('resistance'),'compliance'))
-                f=share(comp) if comp is not None else None
+                f=share(comp) if comp is not None and rule is not None else None
                 for label,n in here.items():
                     if f is None:unknown[label]+=n
                     else:counted[label]+=n*f
-                nc_states.append(dict(state=self.state_name(sid),**{k:v for k,v in here.items() if v},**({'compliance':round(comp,1),'counted_share':round(f,3)} if comp is not None else {})))
+                nc_states.append(dict(state=self.state_name(sid),**{k:v for k,v in here.items() if v},**({'compliance':round(comp,1)} if comp is not None else {}),**({'counted_share':round(f,3)} if f is not None else {})))
         offsite=c.block('buildings')
         off={label:int(number(child(offsite,key).get('level')) or 0) for key,label in kinds if child(offsite,key) is not None} if offsite is not None else {}
         out=dict(total,in_non_core_states=non_core)
         if any(occupied.values()):out['in_occupied_states']=occupied
+        if any(lost.values()):out['in_owned_states_held_by_others']=lost
         if any(off.values()):out['offsite']=off
-        out['how_the_game_counts']=('civilian/military/dockyards are buildings in owned states. The game counts (panel_owned) all in core states + '
+        out['how_the_game_counts']=('civilian/military/dockyards are buildings in owned states the country also controls. The game counts (panel_owned) all in core states + '
                                     'floor(sum of those in non-core states x counted_share) + offsite; trade comes on top (construction_panel). '
-                                    'Factories in occupied states are not computed. Fractional non-core sums near an integer boundary can round either way in-game.')
+                                    'Factories in occupied states are not computed; factories in owned states that another country controls are left out '
+                                    '(in_owned_states_held_by_others). Fractional non-core sums near an integer boundary can round either way in-game.')
         floor=lambda x:int(math.floor(x+1e-9))
-        po={label:total[label]-non_core[label]+floor(counted[label])+off.get(label,0) for _,label in kinds}
-        core_civ=total['civilian']-non_core['civilian']
-        po.update(in_core_states=core_civ,non_core_counted=floor(counted['civilian']),non_core_by_compliance=round(counted['civilian'],2))
+        listed=lambda d:', '.join(f'{v} {k}' for k,v in d.items() if v)
+        # Without the rule nothing says how much of a non-core factory counts: that kind's Owned is unknown, not a guess.
+        settled=lambda label:rule is not None or not non_core[label]
+        low={label:total[label]-non_core[label]+off.get(label,0) for _,label in kinds}
+        po={label:low[label]+floor(counted[label]) if settled(label) else None for _,label in kinds}
+        whole=floor(counted['civilian'])
+        po.update(in_core_states=total['civilian']-non_core['civilian'],non_core_counted=whole if settled('civilian') else None,
+                  non_core_by_compliance=round(counted['civilian'],2) if settled('civilian') else None)
         if rule is not None:
             po['rule']=(f"share = 1 {rule['base']:+g} {rule['per_compliance']:+g} x compliance"+''.join(f" {t['local_factories']:+g} from {t['threshold']:g} %" for t in rule['thresholds'])+' (game files); sum per kind, rounded down')
             if rule.get('not_counted'):po['rule_not_counted']=rule['not_counted']
-        else:po['rule']='game files give no non-core factory rule: compliance used as the share'
+        else:
+            po['rule']=('the non-core factory rule could not be read from the game files: how much of a factory in an owned non-core state counts is unknown, '
+                        'so a kind with such factories has no Owned number here, only its bounds in owned_between')
+            between={label:[low[label],low[label]+non_core[label]] for _,label in kinds if not settled(label)}
+            if between:po['owned_between']=between
         if off.get('civilian'):
             po['offsite']=off['civilian']
-            # The game's tooltip shows the offsite factories (the country's own buildings block) as their own line.
-            po['tooltip_lines']={'Owned':po['civilian']-off['civilian'],'From occupation':off['civilian']}
-        frac=counted['civilian']-math.floor(counted['civilian']+1e-9)
-        if non_core['civilian'] and frac<0.05:
+            if po['civilian'] is not None:
+                # The offsite factories (the country's own buildings block) are shown as their own line.
+                po['tooltip_lines']={'Owned':po['civilian']-off['civilian'],'From occupation':off['civilian']}
+                po['tooltip_lines_note']=('Owned = in_core_states + non_core_counted; From occupation = offsite. The two add up to civilian; '
+                                          'which of the game\'s two lines holds which part has not been checked against the game\'s tooltip.')
+        frac=counted['civilian']-whole
+        # An edge exists only where a counted non-core factory can drop out: nothing takes Owned below the core states.
+        if rule is not None and whole>=1 and frac<0.05:
             n=po['civilian']
             po['on_rounding_edge']=f"{round(counted['civilian'],3)} lies just above a whole number: a small change in compliance or a threshold modifier can make Owned {n-1} or {n}."
             po['owned_either']=[n-1,n]
-        if any(unknown.values()):po['not_counted']=f"factories in non-core states without saved compliance: {', '.join(f'{v} {k}' for k,v in unknown.items() if v)}"
-        if any(occupied.values()):po['not_counted_occupied']=f"factories in occupied states ({', '.join(f'{v} {k}' for k,v in occupied.items() if v)}): share by occupation law, not computed"
+        if rule is not None and any(unknown.values()):po['not_counted']=f"factories in non-core states without saved compliance: {listed(unknown)}; with them Owned can only be higher"
+        if any(occupied.values()):po['not_counted_occupied']=f"factories in occupied states ({listed(occupied)}): share by occupation law, not computed"
+        if any(lost.values()):po['not_counted_held_by_others']=f"factories in owned states controlled by another country ({listed(lost)}): not counted for the owner"
         out['panel_owned']=po
         if nc_states:
             nc_states.sort(key=lambda r:-(r.get('civilian',0)+r.get('military',0)+r.get('dockyards',0)))
@@ -1529,87 +1900,133 @@ class Intelligence:
         return imp,exp
 
     def trade_factories(self,c):
-        """Civilian factories trade gives and takes: floor(sum of exported x cic) come on top of Owned, floor(sum of
-        imported x cic) are spent on the imports; cic per resource from common/resources (0.125: one factory per 8 units).
+        """Civilian factories trade gives and takes. Every saved deal carries its price (required_cic): the seller's
+        factories from trade and the buyer's import cost are the sums over their own deals, so both sides of a deal and
+        hoi4_get_resources show the same figure. A deal without a saved price is counted as unknown, not as 0.
+        Only where the save holds no deal records for the traded units is floor(units x cic) used instead (cic per
+        resource from common/resources), and the answer says so (factories_from / import_cost_from).
         None when the save holds no exported block or the game files are missing."""
         r=c.block('resources');ex=r.block('exported') if r is not None else None
         gd=self.game
         if ex is None or gd is None:return None
         cic={k:number(b.get('cic')) for k,b in gd.direct_definitions('resources','resources').items()}
-        missing=set()
+        missing=set();unreadable=set()
         def factories(block):
             units=0.0;amount=0.0
             for k,v in (block.scalars().items() if block is not None else ()):
                 n=number(v)
                 if not n:continue
+                # A damaged save can hold a number beyond float range: that resource is left out and named, the tool still answers.
+                try:
+                    n=float(n);part=n*cic[k] if cic.get(k) is not None else None
+                except ArithmeticError:
+                    unreadable.add(str(k));continue
                 amount+=n
-                if cic.get(k) is None:missing.add(str(k));continue
-                units+=n*cic[k]
-            return int(math.floor(units+1e-9)),round(amount,1)
+                if part is None:missing.add(str(k));continue
+                units+=part
+            units=finite(units);amount=finite(amount)
+            return (int(math.floor(units+1e-9)) if units is not None else None),(round(amount,1) if amount is not None else None)
         exp,exp_units=factories(ex);imp,imp_units=factories(r.block('imported'))
+        rates=', '.join(f'{k} {v:g}' for k,v in sorted(cic.items(),key=lambda x:str(x[0])) if v is not None)
         out=dict(factories=exp,exported_units=exp_units,import_cost=imp,imported_units=imp_units,
-                 rule='exports: floor(units x cic 0.125); imports: the civilian factories each deal costs, as saved')
+                 rule=('factories (exports) and import_cost (imports): the civilian factories each saved deal costs (required_cic), summed; '
+                       f"floor(units x cic) only where the save holds no deal records (cic from common/resources: {rates or 'not found'})"))
         tag=next((k for k,b in named_children(self.root.block('countries')) if b is c),None)
-        deals,_=self.trade_deals(tag) if tag else (None,None)
-        if deals is not None and (deals or not imp_units):
-            # The game pays per deal (required_cic: e.g. 9 units per factory with a trade bonus), not floor(units x cic).
-            out['import_cost']=int(sum(d['factories'] or 0 for d in deals));out['import_deals']=len(deals)
-        else:
-            out['import_cost_from']='floor(imported units x cic): the save holds no deals for these imports'
-        if missing:out['not_counted']=f"no cic in the game files for {', '.join(sorted(missing))}"
+        bought,sold=self.trade_deals(tag) if tag else (None,None)
+        for deals,units,key,side in ((sold,exp_units,'factories','export'),(bought,imp_units,'import_cost','import')):
+            if deals is not None and (deals or units==0):
+                # The game pays per deal (required_cic: e.g. 9 units per factory with a trade bonus), not floor(units x cic).
+                priced=[d['factories'] for d in deals if d['factories'] is not None]
+                cost=numbers_sum(priced) if priced else (None if deals else 0)
+                out[key]=int(cost) if cost is not None else None
+                out[side+'_deals']=len(deals)
+                if len(priced)<len(deals):out[key+'_unknown_deals']=len(deals)-len(priced)
+            else:
+                out[key+'_from']=f'floor({side}ed units x cic): the save holds no deals for these {side}s'
+        gaps=([f"no cic in the game files for {', '.join(sorted(missing))}"] if missing else [])+([f"saved amount out of range for {', '.join(sorted(unreadable))}"] if unreadable else [])
+        if gaps:out['not_counted']='; '.join(gaps)
         return out
 
     def construction_panel(self,tag,c,owned,cg,trade=None):
-        """The construction panel's tooltip from the game's rule:
+        """The construction panel's tooltip from the game's rule (field_notes.construction_panel says the same):
         Total = Owned + factories from trade; Given to Overlord = round(cic_to_overlord_factor x Total);
-        Consumer Goods = round(consumer goods share x (Total - Given to Overlord - factories spent on imports));
-        the rest is for construction. Owned is factories_owned.panel_owned.civilian."""
+        Consumer Goods = floor(consumer goods share x (Total - Given to Overlord + military factories)), at least the
+        define minimum and never more than the civilian factories left; the factories the import deals cost come off
+        next and the rest is for construction. Owned is factories_owned.panel_owned.civilian; where that is unknown
+        (no non-core factory rule) there is no estimate, only one row for each end of the possible range."""
         if not owned or not cg:return None
         from .ingredients import lines_for
-        over=round(sum(l['pct'] for l in lines_for(self,tag,c,'cic_to_overlord_factor',scale=1)[0]),4)
+        over_lines,over_unread=lines_for(self,tag,c,'cic_to_overlord_factor',scale=1)
+        over=round(sum(l['pct'] for l in over_lines),4)
         rnd=lambda x:int(math.floor(x+0.5))
-        tr=trade['factories'] if trade else 0;imp=trade['import_cost'] if trade else 0
+        tr=(trade.get('factories') or 0) if trade else 0;imp=(trade.get('import_cost') or 0) if trade else 0
         po=owned.get('panel_owned') or {}
-        mil=po.get('military') if po.get('military') is not None else owned.get('military') or 0
         least=self.game.define_number('NProduction.MINIMUM_NUMBER_OF_FACTORIES_TAKEN_BY_CONSUMER_GOODS_VALUE',0) or 0
-        def panel(n):
+        def panel(n,mil):
             t=n+tr
-            g=rnd(over*t) if over>0 else 0
+            g=min(t,rnd(over*t)) if over>0 else 0
             # Consumer goods base = civilian factories after the overlord share (trade included) plus military
             # factories, rounded down; dockyards do not count.
-            cons=max(int(math.floor(cg['share']*(t-g+mil)+1e-9)),int(least))
-            free=t-g-imp-cons
-            return dict(owned=n,from_trade=tr,total=t,given_to_overlord=g,trade_imports=imp,consumer_goods=cons,in_use=g+imp+cons,unused=free,for_construction=free)
-        out=dict(overlord_factor=over,consumer_goods_share=cg['share'],consumer_goods_base=dict(civilian_after_overlord_plus_military=None,military=mil),
+            wanted=max(int(math.floor(cg['share']*(t-g+mil)+1e-9)),int(least))
+            # Consumer goods cannot take more civilian factories than there are.
+            cons=min(wanted,t-g)
+            free=t-g-cons-imp
+            row=dict(owned=n,from_trade=tr,total=t,given_to_overlord=g,trade_imports=imp,consumer_goods=cons,in_use=min(t,g+imp+cons),unused=max(free,0),for_construction=max(free,0))
+            notes=[]
+            if wanted>cons:
+                row['consumer_goods_wanted']=wanted
+                notes.append('consumer goods take every civilian factory left')
+            if free<0:
+                row['imports_short_by']=-free
+                notes.append('the import deals cost more civilian factories than are left')
+            if notes:row['note']='; '.join(notes)
+            return row
+        def ends(label):
+            # (lowest, highest) Owned of one kind: equal when panel_owned holds the number.
+            if po.get(label) is not None:return po[label],po[label]
+            n=owned.get(label) or 0;nc=(owned.get('in_non_core_states') or {}).get(label) or 0;off=(owned.get('offsite') or {}).get(label) or 0
+            return n-nc+off,n+off
+        (low,high),(mil_low,mil_high)=ends('civilian'),ends('military')
+        out=dict(overlord_factor=over,consumer_goods_share=cg['share'],consumer_goods_base=dict(civilian_after_overlord_plus_military=None,military=mil_low if mil_low==mil_high else None),
                  formula='see field_notes.construction_panel')
+        if over_unread:out['overlord_factor_not_counted']=over_unread
         if trade:
             out['from_trade']=trade
             if trade.get('import_cost_from'):
                 out['imports_note']=('trade_imports is estimated from the imported units: the save holds no deals for them. The game pays per deal; '
                                      'read the trade screen.')
+            elif trade.get('import_cost_unknown_deals'):
+                out['imports_note']=f"trade_imports leaves out {trade['import_cost_unknown_deals']} import deal(s) whose cost the save does not hold; read the trade screen."
+            if trade.get('factories_unknown_deals'):
+                out['exports_note']=f"from_trade leaves out {trade['factories_unknown_deals']} export deal(s) whose price the save does not hold; read the trade screen."
         else:out['from_trade_unknown']='the save holds no exported resources block; factories from trade are not added'
-        if po.get('civilian') is not None:
-            out['estimate']=panel(po['civilian'])
-            e=out['estimate'];out['consumer_goods_base']['civilian_after_overlord_plus_military']=e['total']-e['given_to_overlord']+mil
+        # Factories that panel_owned leaves out are missing from every row below as well.
+        gaps=[po[k] for k in ('not_counted','not_counted_occupied') if po.get(k)]
+        if gaps:
+            out['not_counted']=gaps
+            out['not_counted_note']='Owned, Total, Consumer Goods and for_construction leave these factories out: where the game counts a share of them its figures are higher.'
+        if (low,mil_low)==(high,mil_high):
+            out['estimate']=panel(low,mil_low)
+            e=out['estimate'];out['consumer_goods_base']['civilian_after_overlord_plus_military']=e['total']-e['given_to_overlord']+mil_low
             out['if_owned']=[out['estimate']]
             if po.get('on_rounding_edge'):
-                out['if_owned']=[panel(n) for n in po['owned_either']]
+                out['if_owned']=[panel(n,mil_low) for n in po['owned_either']]
                 out['note_rounding']=po['on_rounding_edge']
             return out
-        civ=owned.get('civilian') or 0;nc=(owned.get('in_non_core_states') or {}).get('civilian') or 0;off=(owned.get('offsite') or {}).get('civilian') or 0
-        low,high=civ-nc+off,civ+off
-        out['if_owned']=[panel(low)]+([panel(high)] if high!=low else [])
-        if high!=low:out['note']=f'Owned is between {low} (non-core states not counted) and {high} (all counted); read Owned in the game and use that row, or the formula.'
+        out['if_owned']=[panel(low,mil_low),panel(high,mil_high)]
+        out['note']=(f'Owned is between {low} (no factory in an owned non-core state counted) and {high} (all counted): the game\'s non-core factory rule could not be read. '
+                     'Read Owned in the game and use that row, or the formula.')
         return out
 
     def consumer_goods_share(self,c):
         """The share of civilian factories that goes to consumer goods, from the country's ideas and laws:
-        consumer_goods_expected_value (the economy law) x (1 + consumer_goods_factor). The game applies it to the
-        factories left after any share given to the overlord (plus military factories);
-        the stability effect is added at the estimated stability (stability_effect)."""
+        the summed consumer_goods_expected_value (the economy law) x the product of (1 + consumer_goods_factor) over
+        every source, stability effect included (at the estimated stability, stability_effect). The game applies it to
+        the factories left after any share given to the overlord (plus military factories). Held sources whose value
+        the save does not hold are named in not_counted."""
         gd=self.game
         if gd is None:return None
-        from .ingredients import held_sources
+        from .ingredients import held_sources,lines_for
         tag=next((k for k,b in named_children(self.root.block('countries')) if b is c),None)
         held,_=held_sources(self,tag,c) if tag else ([],[])
         expected=0.0;factor=0.0;product=1.0;parts=[]
@@ -1629,12 +2046,25 @@ class Intelligence:
                  note='consumer goods = floor(share x (civilian factories after any overlord share, trade included, + military factories)); '
                       'the factors are multiplied, the stability effect is scaled as in the game.')
         if low and share<low:out['minimum_share']=low
+        # Held sources whose value for either modifier the save does not hold: left out of share, so they are named.
+        unread=list(dict.fromkeys(x for m in ('consumer_goods_expected_value','consumer_goods_factor') for x in lines_for(self,tag,c,m)[1])) if tag else []
+        if unread:out['not_counted']=unread
         return out
 
     def production(self,tag,c,limit):
         prod=c.block('production');eq=self.equipment();mios=[]
         for key,b in named_children(child(prod,'industrial_organisations')):
-            row=dict(key=key,name=self.mio_name(key) if self.game is not None else None,id=identifier(b),size=b.get('size'),funds=b.get('funds'),traits=[' '.join(x.raw(300).split()) if isinstance(x,Block) else x for x in b.values('trait')])
+            traits=[];cut_traits=False
+            for x in b.values('trait'):
+                if isinstance(x,Block):
+                    text=x.raw(301)
+                    if len(text)>300:
+                        # A long saved trait block is shown up to its last whole token, and the row says so.
+                        text=text[:300].rsplit(None,1)[0];cut_traits=True
+                    x=' '.join(text.split())
+                traits.append(x)
+            row=dict(key=key,name=self.mio_name(key) if self.game is not None else None,id=identifier(b),size=b.get('size'),funds=b.get('funds'),traits=traits)
+            if cut_traits:row['traits_truncated']=True
             # Traits the country has bought for the organisation: one saved `unlocked = { trait = … }` each.
             tokens=[t for t in (u.get('trait') for u in b.blocks('unlocked')) if isinstance(t,str)]
             known=self.game.mio_traits(key) if self.game is not None else {}
@@ -1688,8 +2118,9 @@ class Intelligence:
         for name,rows in [('military',military),('dockyards',naval),('civs',queue)]:
             factory[name+'_active_observed_sum']=finite(sum(number(x['active_factories']) or 0 for x in rows)) if prod is not None else None
             factory[name+'_active_missing_records']=sum(x['active_factories'] is None for x in rows) if prod is not None else None
-        designs=sorted([x for x in eq.values() if x.get('creator')==tag and not x['obsolete'] and not x['is_frame']],key=lambda x:(not bool(x.get('modules')),-(x.get('version') or 0)))
-        return dict(layout_present=prod is not None,field_notes=PRODUCTION_FIELD_NOTES,factory_summary=factory,military_lines=bounded(military,limit),naval_lines=bounded(naval,limit),construction_queue=bounded(queue,limit),stockpile_totals_by_archetype=dict(totals),stockpile_in_storage=bounded(stock,limit),equipment_designs=bounded(designs,limit),military_industrial_organisations=bounded(mios,limit),evidence='country/production and global equipments; observed factory sums exclude records with missing active counts; factory totals are absent when the country has no production block and 0 when it has one without lines of that kind. speed_cost_ratio is arithmetic on saved raw values, not a verified per-day output prediction. equipment_name / name = the design\'s saved name, or the in-game name of its type when the player never named it (archetype keeps the key). equipment_designs: stats and mission_stats are computed from the installed game files (chassis/hull base + modules + design_team_bonus). military_industrial_organisations: traits_unlocked = the traits bought for the organisation (saved unlocked records) with their in-game name and the bonus rule from the game files; traits_unlocked_count against size shows unspent growth')
+        designs=sorted([x for x in eq.values() if x.get('creator')==tag and not x['obsolete'] and not x['is_frame']],key=lambda x:(not bool(x.get('modules')),-(number(x.get('version')) or 0)))
+        designs[:limit]=[self.design_with_stats(x) for x in designs[:limit]]
+        return dict(layout_present=prod is not None,field_notes=PRODUCTION_FIELD_NOTES,factory_summary=factory,military_lines=bounded(military,limit),naval_lines=bounded(naval,limit),construction_queue=bounded(queue,limit),stockpile_totals_by_archetype=dict(totals),stockpile_in_storage=bounded(stock,limit),equipment_designs=bounded(designs,limit),military_industrial_organisations=bounded(mios,limit),evidence='country/production and global equipments; observed factory sums exclude records with missing active counts; factory totals are absent when the country has no production block and 0 when it has one without lines of that kind. speed_cost_ratio is arithmetic on saved raw values, not a verified per-day output prediction. equipment_name / name = the design\'s saved name, or the in-game name of its type when the player never named it (archetype keeps the key). equipment_designs: stats and mission_stats are computed from the installed game files (chassis/hull base + modules + design_team_bonus). military_industrial_organisations: traits_unlocked = the traits bought for the organisation (saved unlocked records) with their in-game name and the bonus rule from the game files; traits_unlocked_count against size shows unspent growth; traits = the saved trait records, a block longer than 300 characters cut at a whole token (traits_truncated)')
 
     def air_base_label(self,bid):
         """What a wing's base_id is: a carrier (ship, task force, deck capacity) or the airfields of a state.
@@ -1719,13 +2150,17 @@ class Intelligence:
         for w in rows:
             if number(w.get('count')) is not None:counts[str(w.get('definition') or 'unknown')]+=w['count']
         regions=self.air_balance(tag) if tag else []
-        return dict(layout_present=strategic is not None or bool(wings),active_mission_wings=sum(1 for x in rows if x.get('mission',{}).get('active')=='yes'),region_balance=regions,wings=bounded(rows,limit),aircraft_by_type=dict(counts),aircraft_total=sum(counts.values()) if strategic is not None or wings else None,coverage='recognized wing pools and air_wing blocks; absent layouts remain unknown',evidence='strategic_air/TAG/air_wing_pool/air_wings and country air_wing layouts. base = what base_id is, from strategic_air/air_base: kind carrier (ship name when the save holds one, ship_class, task_force, capacity = planes the deck holds) or kind airfield (state, capacity = planes the state\'s air bases hold); absent when the save has no record for the id')
+        present=strategic is not None or bool(wings)
+        # No wing layout in the save: how many wings fly a mission is unknown, like aircraft_total.
+        return dict(layout_present=present,active_mission_wings=sum(1 for x in rows if x.get('mission',{}).get('active')=='yes') if present else None,region_balance=regions,wings=bounded(rows,limit),aircraft_by_type=dict(counts),aircraft_total=sum(counts.values()) if strategic is not None or wings else None,coverage='recognized wing pools and air_wing blocks; absent layouts remain unknown',evidence='strategic_air/TAG/air_wing_pool/air_wings and country air_wing layouts. base = what base_id is, from strategic_air/air_base: kind carrier (ship name when the save holds one, ship_class, task_force, capacity = planes the deck holds) or kind airfield (state, capacity = planes the state\'s air bases hold); absent when the save has no record for the id. region_balance: the strategic regions where this country flies an active mission (not cut by limit), with the summed effective air superiority per side: own, allied (faction members, the country\'s subjects and its overlord) and enemy (at war); a side whose wings have no saved superiority has no superiority value (superiority_unknown_wings counts them) and friendly_share_pct is then left out')
 
     def air_balance(self,tag,regions=None,all_regions=False):
         # Sum active-mission effective_air_superiority per strategic region and side,
         # across every country's wings (save data exceeds in-game fog of war).
         # all_regions: also regions where the player has no wings (for a named region).
-        enemies=self.enemies_of(tag);allies=self.allies_of(tag)
+        enemies=self.enemies_of(tag);allies=self.own_side(tag)
+        # Subjects and the overlord fight on the same side whether or not a faction holds them.
+        rel=self.relations_of(tag);allies=allies|((rel['subjects']|rel['overlords'])-enemies)
         wanted=regions;regions={}
         for owner,pools in named_children(self.root.block('strategic_air')):
             side='own' if owner==tag else 'allied' if owner in allies else 'enemy' if owner in enemies else ('neutral' if all_regions else None)
@@ -1736,8 +2171,11 @@ class Intelligence:
                     if m is None or m.get('active')!='yes' or m.get('strategic_region') is None:continue
                     if wanted is not None and m.get('strategic_region') not in wanted:continue
                     r=regions.setdefault(m.get('strategic_region'),{})
-                    entry=r.setdefault(side,dict(superiority=0.0,planes=0,missions=Counter()))
-                    entry['superiority']+=number(m.get('effective_air_superiority')) or 0
+                    entry=r.setdefault(side,dict(superiority=0.0,valued=0,unvalued=0,planes=0,missions=Counter()))
+                    # A mission without a saved value is unknown, not 0: it is counted apart and never summed.
+                    sup=number(m.get('effective_air_superiority'))
+                    if sup is None:entry['unvalued']+=1
+                    else:entry['superiority']+=sup;entry['valued']+=1
                     # A saved 0 is a known value; the wing size stands in only when no effective count is saved.
                     planes=number(m.get('effective_planes_count'))
                     entry['planes']+=planes if planes is not None else number(w.get('count')) or 0
@@ -1745,10 +2183,17 @@ class Intelligence:
         out=[]
         for rid,sides in regions.items():
             if 'own' not in sides and not all_regions:continue
+            row=dict(region=self.region_label(rid),id=rid)
+            for k,v in sides.items():
+                side_row=dict(superiority=round(v['superiority'],1) if v['valued'] else None,planes=v['planes'],missions=dict(v['missions']))
+                if v['unvalued']:side_row['superiority_unknown_wings']=v['unvalued']
+                row[k]=side_row
             friendly=sum(sides[k]['superiority'] for k in ('own','allied') if k in sides)
             hostile=sides.get('enemy',{}).get('superiority',0)
-            row=dict(region=self.region_label(rid),id=rid,**{k:dict(superiority=round(v['superiority'],1),planes=v['planes'],missions=dict(v['missions'])) for k,v in sides.items()})
-            row['friendly_share_pct']=round(friendly/(friendly+hostile)*100,1) if friendly+hostile>0 else None
+            # A share over a sum that leaves wings out would look exact and be wrong.
+            unvalued=sum(sides[k]['unvalued'] for k in ('own','allied','enemy') if k in sides)
+            row['friendly_share_pct']=round(friendly/(friendly+hostile)*100,1) if friendly+hostile>0 and not unvalued else None
+            if unvalued:row['friendly_share_note']=f'{unvalued} wing(s) on a mission here have no saved air superiority: the share is unknown'
             out.append(row)
         out.sort(key=lambda r:(r['friendly_share_pct'] if r['friendly_share_pct'] is not None else 101))
         return out
@@ -1760,17 +2205,26 @@ class Intelligence:
             if isinstance(x.value,Block) and x.value.get('country')==tag:return x.value
         return None
 
+    class DoctrineState(tuple):
+        """(grand doctrines, subdoctrines, rewards) plus where they were read: source is 'record' (the save's
+        doctrine/countries record: complete) or 'unit_modifiers' (the fallback: only doctrines that carry unit
+        modifiers, so a doctrine missing from it is unknown, not inactive)."""
+        source=None
+
     def doctrine_state(self,c,tag=None):
         tag=tag or next((k for k,b in named_children(self.root.block('countries')) if b is c),None)
         rec=self.doctrine_record(tag) if tag else None
         grand,subs,rewards=[],[],{}
+        def state(source):
+            out=self.DoctrineState((grand,subs,rewards));out.source=source
+            return out
         if rec is not None:
             for f in [x.value for x in (rec.block('folder') or Block('')).entries() if isinstance(x.value,Block)]:
                 if f.get('grand_doctrine'):grand.append(f.get('grand_doctrine'))
                 for t in [y.value for y in (f.block('tracks') or Block('')).entries() if isinstance(y.value,Block)]:
                     if t.get('sub_doctrine'):
                         subs.append(t.get('sub_doctrine'));rewards[t.get('sub_doctrine')]=number(t.get('rewards')) or 0
-            return grand,subs,rewards
+            return state('record')
         # Fallback: unit_modifiers lists only doctrines that carry unit modifiers.
         for b in [x for x in (child(c.block('deployment'),'unit_modifiers') or Block('')).entries() if isinstance(x.value,Block) and x.key is None]:
             v=b.value;t,i=v.get('type'),v.get('id')
@@ -1778,15 +2232,21 @@ class Intelligence:
             if t=='grand_doctrine' and i not in grand:grand.append(i)
             elif t=='sub_doctrine' and i not in subs:subs.append(i)
             elif t=='rewards':rewards[i]=rewards.get(i,0)+1
-        return grand,subs,rewards
+        return state('unit_modifiers')
+
+    @staticmethod
+    def experience_shown(x):
+        """Saved experience for display, cut (not rounded) to one decimal: 19.96 must not read as the 20 a spirit costs."""
+        return math.floor(x*10+1e-9)/10
 
     def doctrines(self,c,limit=20,full_spirits=False,spirits=True):
-        from .gamefiles import render
-        import math
+        """The country's doctrines by folder and track, with Officer Corps spirits. limit bounds the alternatives
+        listed per track (alternatives_total says how many exist)."""
+        from .gamefiles import render,cut
         tag=next((k for k,b in named_children(self.root.block('countries')) if b is c),None)
         rec=self.doctrine_record(tag) if tag else None
         xp=c.block('experience_status')
-        exp={k:round(number(value(xp,k+'_experience')),1) for k in ('army','navy','air') if number(value(xp,k+'_experience')) is not None}
+        exp={k:self.experience_shown(number(value(xp,k+'_experience'))) for k in ('army','navy','air') if number(value(xp,k+'_experience')) is not None}
         # Without a doctrine/countries record only deployment/unit_modifiers is left: it lists
         # just the doctrines that carry unit modifiers and no mastery, so it can be incomplete.
         FALLBACK='deployment/unit_modifiers'
@@ -1824,17 +2284,29 @@ class Intelligence:
                         # Mastery is cumulative; each reward costs its `mastery` (0 is a real cost) or the default.
                         costs=[number(x.get('mastery')) for _,x in rlist[:got+1]]
                         total=sum(default_cost if x is None else x for x in costs)
-                        nb=rlist[got][1];eff=' '.join(f'{e.key} {e.operator} '+('{ '+render(e.value)+' }' if isinstance(e.value,Block) else str(e.value)) for e in nb.entries() if e.key and e.key!='mastery')
+                        nb=rlist[got][1];effects=[f'{e.key} {e.operator} '+('{ '+render(e.value)+' }' if isinstance(e.value,Block) else str(e.value)) for e in nb.entries() if e.key and e.key!='mastery']
                         row['next_reward']=dict(name=self.game.name(f'{chosen}_{rlist[got][0]}') or rlist[got][0])
                         if mastery is not None:
                             need=total-mastery
                             row['next_reward']['mastery_needed']=round(max(need,0),1)
                             # Days until the threshold is reached: always rounded up.
                             if daily and daily>0 and need>0:row['next_reward']['days_at_current_rate']=math.ceil(round(need/daily,6))
-                        row['next_reward']['effects']=eff[:200]
+                        # Whole effects only, up to about 200 characters: a cut never ends inside a value, and it is flagged.
+                        shown=[]
+                        for e in effects:
+                            if shown and len(' '.join(shown+[e]))>200:break
+                            shown.append(e)
+                        eff,dropped=cut(' '.join(shown),200) if len(shown)==1 else (' '.join(shown),False)
+                        row['next_reward']['effects']=eff
+                        if dropped or len(shown)<len(effects):
+                            row['next_reward']['effects_truncated']=True
+                            row['next_reward']['effects_total']=len(effects)
             else:
                 row['subdoctrine']=None
-            if t:row['alternatives']=list(dict.fromkeys(name('subdoctrine',s) for s,r in sd.items() if r.get('track')==t and s!=chosen))[:8]
+            if t:
+                alts=list(dict.fromkeys(name('subdoctrine',s) for s,r in sd.items() if r.get('track')==t and s!=chosen))
+                row['alternatives']=alts[:limit]
+                if len(alts)>limit:row['alternatives_total']=len(alts)
             return row
         game_folders=sorted({r.get('folder') for r in gd.values() if r.get('folder')})
         saved={}
@@ -1849,11 +2321,24 @@ class Intelligence:
         def folder_row(folder,f):
             g=f.get('grand_doctrine');keys=track_keys(g)
             saved_tracks=[y.value for y in (f.block('tracks') or Block('')).entries() if isinstance(y.value,Block)]
+            # A saved track belongs to the track its subdoctrine has in the game files; the saved position decides
+            # only for a track without a subdoctrine or with one the game files do not know.
+            slot={};rest=[]
+            for i,st in enumerate(saved_tracks):
+                home=sd.get(st.get('sub_doctrine'),{}).get('track')
+                if home in keys and home not in slot:slot[home]=(i,st)
+                else:rest.append((i,st))
+            for t in keys:
+                if t not in slot and rest and rest[0][0]<len(keys):slot[t]=rest.pop(0)
             tracks=[]
-            for i,t in enumerate(keys):
-                st=saved_tracks[i] if i<len(saved_tracks) else None
-                tracks.append(track_row(t,st,st.get('sub_doctrine') if st is not None else None))
-            for st in saved_tracks[len(keys):]:
+            for n,t in enumerate(keys):
+                i,st=slot.get(t,(n,None))
+                chosen=st.get('sub_doctrine') if st is not None else None
+                tracks.append(track_row(t,st,chosen))
+                if i!=n:tracks[-1]['saved_position']=f'saved as track {i+1} of this folder; saved tracks are placed by the track their subdoctrine has in the game files'
+                # Two saved tracks whose subdoctrines share one game track: the second can only be placed by position.
+                if chosen and sd.get(chosen,{}).get('track') not in (None,t):tracks[-1]['track_mismatch']='the game files put this subdoctrine on another track; milestone flags are left out'
+            for _,st in rest:
                 # Saved tracks the installed game does not list for this grand doctrine are shown as saved.
                 chosen=st.get('sub_doctrine');row=track_row(sd.get(chosen,{}).get('track') if chosen else None,st,chosen)
                 row['unmatched']='saved track that the installed game does not list for this grand doctrine'
@@ -1861,6 +2346,7 @@ class Intelligence:
             # A track's milestone is the grand doctrine's reward for completing it (all its rewards unlocked).
             row_tracks=set(self.game.battalion_row_milestones().get(g,()))
             for t,tr in zip(keys,tracks):
+                if tr.get('track_mismatch'):continue
                 got,_,total=str(tr.get('rewards') or '').partition('/')
                 if got.isdigit() and total.isdigit() and int(total)>0:tr['milestone_reached']=int(got)>=int(total)
                 if t in row_tracks:tr['milestone_adds_battalion_row']=True
@@ -1908,7 +2394,7 @@ class Intelligence:
         else:evidence=f'No doctrine/countries record for this country in the save. Grand doctrines and subdoctrines are read from {FALLBACK}, which lists only doctrines that carry unit modifiers: the list can be incomplete, mastery and rewards are unknown, and a folder under no_grand_doctrine or a track without a subdoctrine is not confirmed empty. unplaced holds saved keys the installed game does not put in a folder or track. Names from the installed game (common/doctrines).'
         out=dict(layout_present=rec is not None,folders=folders,no_grand_doctrine=open_folders,unplaced=unplaced if unplaced and any(unplaced.values()) else None,cost_reductions=cost,experience=exp,evidence=evidence)
         if spirits and tag and self.game is not None and self.game.index()['idea']:
-            spirits=self.officer_corps_spirits(tag,c,exp,full=full_spirits)
+            spirits=self.officer_corps_spirits(tag,c,full=full_spirits)
             if spirits:
                 out['officer_corps_spirits']=spirits
                 out['officer_corps_detail']=('full: every candidate with modifiers, failed and unknown requirements' if full_spirits else
@@ -1936,8 +2422,9 @@ class Intelligence:
         gd=getattr(self,'game',None)
         if gd is None or not gd.index()['idea']:return None
         if exp is None:
+            # The saved value as it is: the cost is compared with what the country has, not with a rounded display value.
             xp=c.block('experience_status')
-            exp={k:round(number(value(xp,k+'_experience')),1) for k in ('army','navy','air') if number(value(xp,k+'_experience')) is not None}
+            exp={k:number(value(xp,k+'_experience')) for k in ('army','navy','air') if number(value(xp,k+'_experience')) is not None}
         ideas=set(bare(child(c.block('politics'),'ideas')))
         idx=gd.index()['idea'];slot_costs=gd.idea_slot_costs();ctx=_context(self,tag,c)
         def spirit_info(key,rec,slot_cost,branch):
@@ -1968,13 +2455,16 @@ class Intelligence:
                 reqs=_requirements(b.block('allowed'),ctx,keep_from=True)+_requirements(b.block('visible'),ctx,keep_from=True)+_requirements(b.block('available'),ctx,keep_from=True)
                 row=spirit_info(key,rec,slot_cost,branch)
                 cost=row['xp_cost']
-                results=[r for _,r in reqs]+([have_xp>=cost] if cost is not None and have_xp is not None else [])
+                # A cost that cannot be checked (the save holds no experience for this branch) is unknown, not met.
+                results=[r for _,r in reqs]+([have_xp>=cost if have_xp is not None else None] if cost is not None else [])
                 ready=combine_and(results)
                 row['ready']=WORD[ready]
                 failed=[_rule_text(e) for e,r in reqs if r is False]
-                if cost is not None and have_xp is not None and have_xp<cost:failed.append(f'{branch} experience {have_xp} < {cost}')
+                if cost is not None and have_xp is not None and have_xp<cost:failed.append(f'{branch} experience {math.floor(have_xp*100+1e-9)/100:g} < {cost:g}')
                 _listed(row,'failed',failed,MAX_FAILED)
-                _listed(row,'unknown',[_rule_text(e) for e,r in reqs if r is None],MAX_UNKNOWN)
+                unknown=[_rule_text(e) for e,r in reqs if r is None]
+                if cost is not None and have_xp is None:unknown.append(f'{branch} experience is not in the save (cost {cost:g})')
+                _listed(row,'unknown',unknown,MAX_UNKNOWN)
                 candidates.append(row)
             candidates.sort(key=lambda r:(order.get(r['ready'],1),r['key']))
             # Short rows: xp_cost only where it differs from the slot's cost.
@@ -2000,24 +2490,26 @@ class Intelligence:
         own=set(owned)
         # State ids in numeric order (9, 20, 100), anything else after them as text.
         foreign_cores=sorted((x for x in cores if x not in own),key=lambda x:(not isinstance(x,int),x if isinstance(x,int) else str(x)))
-        options=self.core_options(tag,c,non_core,cores) if self.game is not None and known else None
+        options=self.core_options(tag,c,non_core) if self.game is not None and known else None
         if options:
+            # core_via comes from every option, also from those beyond the rows shown.
             via={}
             for o in options:
                 for s in o['states']:via.setdefault(s['id'],[]).append(o['key'])
             for s in non_core:
                 if s['id'] in via:s['core_via']=via[s['id']]
         core_owned=[self.state_name(k) for k in owned if k in cores]
-        # The three plain lists are cut to `limit`; their full sizes are the *_count keys and
+        # The plain lists are cut to `limit`; their full sizes are the *_count keys and
         # truncated_lists names the ones that were cut.
-        cut=[k for k,n in (('core_owned',len(core_owned)),('cores_not_owned',len(foreign_cores)),('claims',len(claims))) if n>limit]
+        cut=[k for k,n in (('core_owned',len(core_owned)),('core_decisions',len(options or ())),('cores_not_owned',len(foreign_cores)),('claims',len(claims))) if n>limit]
         evidence='country cores/claims and states/<id>/owner. Non-core owned states are sorted by manpower (millions) + factories. Which decision cores a state is in the game files: hoi4_lookup_game_data.'
         if not known:evidence='This country has no saved cores block, so which of its owned states are cores is unknown: core and non-core counts and lists are left out. '+evidence
-        return dict(layout_present=known,owned_states=len(owned),core_owned=core_owned[:limit],core_owned_count=len(core_owned) if known else None,core_states=len(cores) if known else None,non_core_owned_count=len(non_core) if known else None,core_decisions=options,non_core_owned=bounded(non_core,limit),cores_not_owned=[self.state_label(x) for x in foreign_cores][:limit],cores_not_owned_count=len(foreign_cores) if known else None,claims=[self.state_label(x) for x in claims][:limit],claims_count=len(claims) if clb is not None else None,truncated_lists=cut or None,evidence=evidence)
+        return dict(layout_present=known,owned_states=len(owned),core_owned=core_owned[:limit],core_owned_count=len(core_owned) if known else None,core_states=len(cores) if known else None,non_core_owned_count=len(non_core) if known else None,core_decisions=options[:limit] if options else options,core_decisions_count=len(options) if options else None,non_core_owned=bounded(non_core,limit),cores_not_owned=[self.state_label(x) for x in foreign_cores][:limit],cores_not_owned_count=len(foreign_cores) if known else None,claims=[self.state_label(x) for x in claims][:limit],claims_count=len(claims) if clb is not None else None,truncated_lists=cut or None,evidence=evidence)
 
-    def core_options(self,tag,c,non_core,cores):
+    def core_options(self,tag,c,non_core):
         # Decisions from the installed game whose effect cores one of these states,
         # with each understood requirement checked against this save (None = unknown).
+        # All of them, most actionable first: the caller cuts the list and says so.
         from .gamefiles import core_decisions
         from . import triggers
         from .triggers import evaluate,entry,combine_and,_entries
@@ -2084,9 +2576,9 @@ class Intelligence:
                 row['max_now']=min(n,ready_states) if n is not None else None
             else:row['max_now']=0 if all(s['ready']=='no' for s in states) else None
             out.append(row)
-        # Most actionable first: visible, then most ready states; unrelated options are capped.
+        # Most actionable first: visible, then most ready states.
         out.sort(key=lambda o:(o['visible']!='yes',-sum(1 for s in o['states'] if s['ready']=='yes'),-len(o['states'])))
-        return out[:6]
+        return out
 
     def character_tokens(self):
         """Character id -> script token ("USA_franklin_delano_roosevelt") from the root character_manager."""
@@ -2135,9 +2627,18 @@ class Intelligence:
 
     CHARACTER_ROLES=('country_leader','advisors','scientist','corps_commander','field_marshal','navy_leader','operative')
 
+    @staticmethod
+    def leader_role_block(ch):
+        """The country-leader role of a saved character: country_leaders={ country_leader={ ... } } (a container,
+        like advisors/advisor) or a bare country_leader={ ... } block. Both are read, by every reader, until a
+        real save settles which one the game writes."""
+        return child(ch.block('country_leaders'),'country_leader') or ch.block('country_leader')
+
     def unit_leader_assignments(self,c):
         """Map saved unit-leader ids on theatres/fleets to what they command:
-        ((id, type) -> {kind, name}, {id: {kind, name}})."""
+        ((id, type) -> {kind, name} for references saved with a type, {id: {kind, name}} for references
+        saved without one). { id=7 type=60 } and { id=7 type=61 } are different leaders, so a typed
+        reference is never filed under its bare id."""
         by_pair={};by_id={}
         def add(lid,kind,name):
             if lid is None:return
@@ -2145,7 +2646,7 @@ class Intelligence:
             if uid is None:return
             rec=dict(kind=kind,name=name)
             if utype is not None:by_pair[(uid,utype)]=rec
-            by_id.setdefault(uid,rec)
+            else:by_id.setdefault(uid,rec)
         for t in blocks(c.block('theatres'),'theatre'):
             for fg in t.blocks('field_marshal_group'):add(fg.block('leader'),'army_group',fg.get('name'))
             for og in t.blocks('orders_group'):add(og.block('leader'),'army',og.get('name'))
@@ -2191,8 +2692,12 @@ class Intelligence:
                     rb=ch.block(rname)
                     if rb is None:continue
                     rid=rb.block('id');uid=identifier(rid);utype=rid.get('type') if rid is not None else None
+                    # Joined on the saved (id, type) pair. The bare id decides only when one side was saved
+                    # without a type; two typed references that differ in type are two different leaders.
                     ass=by_pair.get((uid,utype)) if utype is not None else None
-                    if ass is None and uid is not None:ass=by_id.get(uid)
+                    if ass is None and uid is not None:
+                        ass=by_id.get(uid)
+                        if ass is None and utype is None:ass=next((r for (i,_),r in by_pair.items() if i==uid),None)
                     traits=[x for x in bare(rb.block('traits')) if isinstance(x,str)]
                     trait_names=[(gd.name(t) if gd is not None else None) or t for t in traits]
                     vis=None
@@ -2206,16 +2711,23 @@ class Intelligence:
                     rec=dict(
                         id=cid,leader_id=uid,leader_type=utype,key=tok or disp,name=disp,role=rname,
                         skill=number(rb.get('skill')),attack=number(rb.get('attack_skill')),defense=number(rb.get('defense_skill')),
-                        planning=number(rb.get('planning_skill')) if rname!='navy_leader' else number(rb.get('maneuvering_skill')),
-                        logistics=number(rb.get('logistics_skill')) if rname!='navy_leader' else number(rb.get('coordination_skill')),
+                        planning=number(rb.get('planning_skill')) if rname!='navy_leader' else None,
+                        logistics=number(rb.get('logistics_skill')) if rname!='navy_leader' else None,
+                        # An admiral's third and fourth skills are other skills than a general's, so they keep their own names.
+                        maneuvering=number(rb.get('maneuvering_skill')) if rname=='navy_leader' else None,
+                        coordination=number(rb.get('coordination_skill')) if rname=='navy_leader' else None,
                         traits=traits,trait_names=trait_names,assigned=ass is not None,
                         assigned_to=ass['name'] if ass else None,assigned_kind=ass['kind'] if ass else None,
                         promoted_from_unit=rb.get('promoted_from_unit')=='yes',in_roster=in_roster,retired=retired,visible=vis,
                     )
                     roster.append(rec)
                     if uid is not None:
+                        # Keys for the readers of an army's or fleet's leader reference: the exact (id, type) pair;
+                        # (id, None) for a reference saved without a type; the bare id only for a leader whose own
+                        # id was saved without a type. A typed reference with another type finds nobody.
                         if utype is not None:by_leader_key[(uid,utype)]=rec
-                        by_leader_key.setdefault(uid,rec)
+                        else:by_leader_key.setdefault(uid,rec)
+                        by_leader_key.setdefault((uid,None),rec)
                     if isinstance(tok,str):by_token.setdefault(tok,rec)
         res=dict(roster=roster,by_leader_key=by_leader_key,by_token=by_token)
         cache[ckey]=res
@@ -2234,8 +2746,9 @@ class Intelligence:
     def character_whereabouts(self,token):
         """Where a character is in this save: the country that holds them (country=), their roles, whether
         hired or retired there, army/fleet command assignment for unit leaders, and whether that country still owns land.
-        None when the save has no such character (not recruited by anyone); also flags holders that own no states
-        (for example a defeated civil-war tag)."""
+        None when character_manager does not hold the character: nobody recruited it, or the save has no
+        character_manager at all (then who holds it is unknown; the caller tells the two apart by that block).
+        Also flags holders that own no states (for example a defeated civil-war tag)."""
         if getattr(self,'_char_blocks',None) is None:
             self._char_blocks={}
             for _,group in named_children(self.root.block('character_manager')):
@@ -2248,7 +2761,7 @@ class Intelligence:
         owners={b.get('owner') for _,b in named_children(self.root.block('states'))}
         for b in found:
             holder=b.get('country')
-            row=dict(held_by=holder,held_by_name=self.country_name(holder) or holder,roles=[r for r in self.CHARACTER_ROLES if b.block(r) is not None])
+            row=dict(held_by=holder,held_by_name=self.country_name(holder) or holder,roles=[r for r in self.CHARACTER_ROLES if b.block(r) is not None or (r=='country_leader' and self.leader_role_block(b) is not None)])
             if 'advisors' in row['roles']:row['advisor_slots']=[a.get('slot') for a in blocks(b.block('advisors'),'advisor')]
             hc=child(self.root.block('countries'),holder) if isinstance(holder,str) else None
             if hc is not None:
@@ -2270,19 +2783,27 @@ class Intelligence:
         return out
 
     def country_leaders(self,c,ruling_party):
-        """The saved party leaders as character tokens: ruling (the ruling party's first leader), ruling_id and all.
-        None when the save cannot settle it (no party block, or a leader id without a known character)."""
+        """The saved party leaders as character tokens: ruling (the ruling party's first leader), ruling_id, all
+        (every resolved leader) and all_known (False when a leader id has no known character, so `all` may miss one).
+        None when the save cannot settle the ruling leader (no party block, or its id has no known character)."""
         parties=child(c.block('politics'),'parties')
         if parties is None:return None
-        tokens=self.character_tokens();ruling=None;ruling_id=None;every=set()
+        tokens=self.character_tokens();ruling=None;ruling_id=None;every=set();complete=True
         for party,b in named_children(parties):
+            first=True
             for _,leader in named_children(b.block('country_leader')):
                 cid=identifier(leader.block('character'))
                 token=tokens.get(cid)
-                if token is None:return None
-                every.add(token)
-                if party==ruling_party and ruling is None:ruling=token;ruling_id=cid
-        return dict(ruling=ruling,ruling_id=ruling_id,all=every) if ruling is not None else None
+                if token is None:
+                    # An unresolved leader makes `all` incomplete; an unresolved first leader of the ruling
+                    # party leaves the ruling leader unknown. A resolved ruling leader is kept either way.
+                    complete=False
+                    if party==ruling_party and first:return None
+                else:
+                    every.add(token)
+                    if party==ruling_party and first:ruling=token;ruling_id=cid
+                first=False
+        return dict(ruling=ruling,ruling_id=ruling_id,all=every,all_known=complete) if ruling is not None else None
 
     def trigger_context(self,tag,c):
         # Everything the trigger evaluator may compare against, from this save.
@@ -2290,10 +2811,14 @@ class Intelligence:
         if getattr(self,'_ctx_key',None)==key:return self._ctx
         focus=self.focus(c);flags=c.block('flags');xp=c.block('experience_status');p=self.politics(c)
         # A section the save does not hold is unknown (None), never an empty stockpile or "not a core".
-        eqb=child(c.block('production'),'equipments');stock={} if eqb is not None else None
+        # Stock whose id is not in the root equipments table cannot be given a type: it is kept as an
+        # unclassified amount, so a has_equipment rule it could decide is unknown instead of a definite no.
+        eqb=child(c.block('production'),'equipments');stock={} if eqb is not None else None;stock_unclassified=0
         for b in blocks(eqb,'equipment'):
             arch=self.equipment().get(identifier(b),{}).get('archetype');n=number(b.get('amount'))
-            if arch and n is not None:stock[arch]=stock.get(arch,0)+n
+            if n is None:continue
+            if arch:stock[arch]=stock.get(arch,0)+n
+            else:stock_unclassified+=n
         cb=c.block('cores');cores={self.state_id(x) for x in bare(cb)}
         states={};owners=set()
         for k,b in named_children(self.root.block('states')):
@@ -2314,8 +2839,8 @@ class Intelligence:
         in_faction=any(tag in [str(x) for x in bare(b.block('members'))] for b in self.root.blocks('faction')+blocks(self.root.block('factions'),'faction'))
         ctx=dict(tag=tag,original_tag=c.get('original_tag',tag),focuses={x.get('focus') if isinstance(x,dict) else x for x in focus['completed']},
                  flags={e.key for e in flags.entries() if e.key} if flags is not None else set(),global_flags={e.key for e in gflags.entries() if e.key} if gflags is not None else set(),
-                 stockpile=stock,states=states,enemies=enemies,at_war=bool(enemies),at_war_non_exiled=bool(enemies-exiled),existing=owners,
-                 dlcs=self.game.dlcs() if self.game is not None else None,government=p['ruling_party'],ideas=set(p['ideas_and_spirits']),
+                 stockpile=stock,stockpile_unclassified=stock_unclassified if eqb is not None else None,states=states,enemies=enemies,at_war=bool(enemies),at_war_non_exiled=bool(enemies-exiled),existing=owners,
+                 government=p['ruling_party'],ideas=set(p['ideas_and_spirits']),
                  techs={k for k,b in named_children(tech) if number(b.get('level')) and b.get('level')>0},is_subject=bool(dip['overlords']),autonomy_state=auto_cur,in_faction=in_faction,
                  has_stability=number(c.get('stability')),has_war_support=number(c.get('war_support')),has_command_power=number(c.get('command_power')),
                  has_army_experience=number(value(xp,'army_experience')),has_navy_experience=number(value(xp,'navy_experience')),has_air_experience=number(value(xp,'air_experience')),has_political_power=number(p['political_power']))
@@ -2335,7 +2860,7 @@ class Intelligence:
         ctx['leaders']=self.country_leaders(c,p['ruling_party'])
         # Party popularity is saved in percent; triggers compare fractions.
         ctx['popularity']={k:number(b.get('popularity'))/100 for k,b in named_children(child(c.block('politics'),'parties')) if number(b.get('popularity')) is not None}
-        wt=self.world_tension();ctx['threat']=wt['pct']/100 if wt else None
+        wt=self.world_tension();ctx['threat']=wt['pct']/100 if wt and wt.get('pct') is not None else None
         ctx['is_major']=c.get('major')=='yes' if c.get('major') is not None else None
         ctx['subjects']={p['subject'] for p in dip['subjects']}
         ctx['capitulated']=value(c.block('diplomacy'),'capitulated')=='yes'
@@ -2379,47 +2904,77 @@ class Intelligence:
 
     @staticmethod
     def repeatable_now(b,ctx,cost,targets_ready=None):
-        # How many times the decision can be taken back-to-back right now. Limits: political
-        # power / cost; each resource gated in `available` and consumed in complete_effect;
-        # once for an untargeted one-shot or timed decision; the state targets that are ready
-        # (pass targets_ready when the caller has counted them). None = no limit is known.
+        # How many times the decision can be taken back-to-back right now. Limits: political power (the
+        # cost, political power the effect takes on top, a has_political_power gate); command power,
+        # army / navy / air experience and equipment that `available` gates and complete_effect takes
+        # (at its top level or inside hidden_effect); once for an untargeted one-shot or timed decision;
+        # the state targets that are ready (pass targets_ready when the caller has counted them).
+        # None = no limit is known. That includes an effect that takes one of these resources where it
+        # is not followed (an if branch, another scope, a variable amount): a count would be a guess.
         from .triggers import evaluate,entry,combine_and
         avail=b.block('available');eff=b.block('complete_effect')
         if avail is None and cost is None:return None
         CAP=100
         limits=[]
-        pp=ctx['has_political_power']
-        if cost and cost>0 and pp is not None:limits.append(min(CAP,max(0,int(pp//cost))))
+        # resource -> (gate in `available`, which is also the context key of the amount held; effect that changes it)
+        SCALAR={'political_power':('has_political_power','add_political_power'),'command_power':('has_command_power','add_command_power'),
+                'army_experience':('has_army_experience','army_experience'),'navy_experience':('has_navy_experience','navy_experience'),
+                'air_experience':('has_air_experience','air_experience')}
+        by_gate={g:r for r,(g,_) in SCALAR.items()};by_effect={e:r for r,(_,e) in SCALAR.items()}
         def gates(block):
             # Top-level conditions, looking through AND-like wrappers.
             for e in (block.entries() if block is not None else []):
                 if isinstance(e.value,Block) and (e.key or '').lower() in ('and','hidden_trigger','custom_trigger_tooltip'):yield from gates(e.value)
                 else:yield e
-        need_eq={};need_xp=None
+        need_eq={};need={}
         for e in gates(avail):
             if e.key=='has_equipment' and isinstance(e.value,Block):
                 for x in e.value.entries():
                     if x.key:need_eq[x.key]=(x.operator,number(x.value))
-            elif e.key=='has_army_experience' and need_xp is None:need_xp=(e.operator,number(e.value))
-        def times(have,step,gate):
-            # Uses until the gate stops holding. Unknown stock, or a gate that spending cannot
-            # break (`<`), gives no limit instead of a 0.
-            op,need=gate
-            if have is None or need is None:return None
-            if op=='>':holds=lambda v:v>need
-            elif op in ('>=','='):holds=lambda v:v>=need
-            else:return None
+            elif e.key in by_gate and by_gate[e.key] not in need:need[by_gate[e.key]]=(e.operator,number(e.value))
+        spend={};spend_eq={};loose=set()
+        def walk(block,followed):
+            # hidden_effect runs in the same scope; effect_tooltip only shows text. Anything else nested
+            # (if, random, another country or state) may not run or may not be this country.
+            for e in (block.entries() if block is not None else []):
+                k=e.key or ''
+                if k=='effect_tooltip':continue
+                if k in by_effect and not isinstance(e.value,Block):
+                    n=number(e.value)
+                    if n is None or (n<0 and not followed):loose.add(by_effect[k])
+                    elif n<0:spend[by_effect[k]]=spend.get(by_effect[k],0)+n
+                elif k=='add_equipment_to_stockpile' and isinstance(e.value,Block):
+                    typ=e.value.get('type');amt=number(e.value.get('amount'))
+                    if amt is None or not isinstance(typ,str) or (amt<0 and not followed):loose.add('equipment')
+                    elif amt<0:spend_eq[typ]=spend_eq.get(typ,0)+amt
+                elif isinstance(e.value,Block):walk(e.value,followed and k=='hidden_effect')
+        walk(eff,True)
+        # Political power always limits (the cost is paid from it); the others only when `available` gates them.
+        if 'political_power' in loose or any(r in need for r in loose) or ('equipment' in loose and need_eq):return None
+        def times(have,step,gate,floor=None):
+            # Uses until the gate (and the floor: political power must cover the cost) stops being met.
+            # Unknown stock, or a gate that spending cannot break (`<`), gives no limit instead of a 0.
+            if have is None:return None
+            ok=lambda v:True
+            op,least=gate if gate is not None else (None,None)
+            if op=='>' and least is not None:ok=lambda v:v>least
+            elif op in ('>=','=') and least is not None:ok=lambda v:v>=least
+            elif floor is None:return None
             n=0
-            while holds(have) and n<CAP:have+=step;n+=1
+            while n<CAP and ok(have) and (floor is None or have>=floor):have+=step;n+=1
             return n
-        for e in (eff.entries() if eff is not None else []):
-            n=None
-            if e.key=='add_equipment_to_stockpile' and isinstance(e.value,Block):
-                typ=e.value.get('type');amt=number(e.value.get('amount'))
-                if typ in need_eq and amt and amt<0 and ctx.get('stockpile') is not None:
-                    n=times(sum(v for a,v in ctx['stockpile'].items() if a.startswith(typ)),amt,need_eq[typ])
-            if e.key=='army_experience' and number(e.value) is not None and number(e.value)<0:
-                n=times(ctx['has_army_experience'],number(e.value),need_xp if need_xp is not None and need_xp[1] is not None else ('>',0))
+        price=cost if cost and cost>0 else 0
+        take=price-spend.get('political_power',0)
+        if take>0:
+            n=times(ctx['has_political_power'],-take,need.get('political_power'),floor=price)
+            if n is not None:limits.append(n)
+        for r,(held,_) in SCALAR.items():
+            if r=='political_power' or r not in need or r not in spend:continue
+            n=times(ctx.get(held),spend[r],need[r])
+            if n is not None:limits.append(n)
+        for typ,amt in spend_eq.items():
+            if typ not in need_eq or ctx.get('stockpile') is None:continue
+            n=times(sum(v for a,v in ctx['stockpile'].items() if a.startswith(typ)),amt,need_eq[typ])
             if n is not None:limits.append(n)
         targets=b.block('targets')
         if b.get('state_target')=='yes' or (targets is not None and all(isinstance(x,int) for x in targets.bare())):
@@ -2441,6 +2996,8 @@ class Intelligence:
     # Parts of the production section, for hoi4_get_production(include=[...]) and for fields that name a part
     # (fields=["construction_queue"]). The notes, evidence and layout flag always stay.
     PRODUCTION_PARTS={'factory_summary':('factory_summary',),'military_lines':('military_lines',),'naval_lines':('naval_lines',),'construction_queue':('construction_queue',),'stockpile':('stockpile_totals_by_archetype','stockpile_in_storage'),'equipment_designs':('equipment_designs',),'mios':('military_industrial_organisations',)}
+    # Every part is also a field of hoi4_get_country_details, under the name hoi4_get_production gives it.
+    ALIASES.update(dict.fromkeys(PRODUCTION_PARTS,'production'))
     PRODUCTION_PART_ALIASES={'designs':'equipment_designs','design':'equipment_designs','queue':'construction_queue','construction':'construction_queue','military_industrial_organisations':'mios','mio':'mios','stockpile_in_storage':'stockpile','stockpile_totals_by_archetype':'stockpile','equipment':'stockpile','factories':'factory_summary'}
 
     def production_part(self,name):
@@ -2484,53 +3041,79 @@ class Intelligence:
                 result['sections']['doctrines']=self.doctrines(c,limit,full_spirits=full_spirits)
                 continue
             if group=='diplomacy':
-                result['sections']['diplomacy']=dict(self.diplomacy(tag,c),opinions=self.opinions(tag,c,limit))
+                result['sections']['diplomacy']=dict(self.diplomacy(tag,c,limit),opinions=self.opinions(tag,c,limit))
                 continue
             if group=='army':
                 result['sections']['army']=self.army(c,limit,tag=tag)
                 continue
             fn=getattr(self,'country_templates' if group=='templates' else group)
-            args=(tag,c,limit) if group in ('production','territory','advisors','political_power','special_projects','variables','intelligence') else ((tag,c) if group in ('logistics','diplomacy') else ((c,) if group in ('focus',) else (c,limit)))
+            args=(tag,c,limit) if group in ('production','territory','advisors','political_power','special_projects','variables','intelligence') else ((tag,c) if group=='logistics' else ((c,) if group in ('focus',) else (c,limit)))
             result['sections'][group]=fn(*args)
             if group=='production' and production_include:result['sections'][group]=self.production_only(result['sections'][group],production_include)
         return result
 
-    def _country_crypto(self,c):
-        """(crypto_department_formed, crypto_strength, crypto_points, decryption_power) of a country from its intelligence_agency/upgrades."""
+    def _crypto_numbers(self,c):
+        """Cryptology figures of a country, from its intelligence_agency/upgrades and the game's upgrade definitions:
+        dict(formed, strength, points, power, base, per_strength, defaults, unread). strength, power and points are
+        None (unknown) when a completed upgrade cannot be read (no game files, or a key they do not define) or the
+        country is not in the save; `unread` names those upgrades. `defaults` names the NIntel defines that were
+        not found, for which the built-in value was used."""
         ia=c.block('intelligence_agency') if c is not None else None
         ups=ia.block('upgrades') if ia is not None else None
         gd=getattr(self,'game',None)
         u_defs=gd.index()['game_definition'] if gd is not None else {}
-        formed=False;strength=0;decrypt=0
+        formed=False;strength=0;decrypt=0;unread=[]
         for uk,v in (ups.scalars().items() if ups is not None else ()):
             lvl=int(number(v) or 0)
             if lvl<=0:continue
             if uk=='upgrade_form_department':formed=True
             urec=u_defs.get(uk)
-            if urec is not None:
-                for l_idx,lb in enumerate(urec['block'].blocks('level'),1):
-                    if l_idx<=lvl:
-                        mb=lb.block('modifier')
-                        cs=number(lb.get('crypto_strength')) if number(lb.get('crypto_strength')) is not None else (number(mb.get('crypto_strength')) if mb is not None else 0)
-                        dp=number(lb.get('decryption_power')) if number(lb.get('decryption_power')) is not None else (number(mb.get('decryption_power')) if mb is not None else 0)
-                        if (lb.get('crypto_department_enabled') or (mb.get('crypto_department_enabled') if mb is not None else None)):formed=True
-                        strength+=int(cs or 0)
-                        decrypt+=int(dp or 0)
-        base_pts=int(gd.define_number('NIntel.CRYPTO_BASE_CRYPTO_POINTS_NEEDED',12000)) if gd is not None else 12000
-        per_str=int(gd.define_number('NIntel.CRYPTO_POINTS_NEEDED_PER_STRENGTH',4250)) if gd is not None else 4250
-        return formed,strength,base_pts+strength*per_str,decrypt
+            if urec is None:unread.append(uk);continue
+            for l_idx,lb in enumerate(urec['block'].blocks('level'),1):
+                if l_idx<=lvl:
+                    mb=lb.block('modifier')
+                    cs=number(lb.get('crypto_strength')) if number(lb.get('crypto_strength')) is not None else (number(mb.get('crypto_strength')) if mb is not None else 0)
+                    dp=number(lb.get('decryption_power')) if number(lb.get('decryption_power')) is not None else (number(mb.get('decryption_power')) if mb is not None else 0)
+                    if (lb.get('crypto_department_enabled') or (mb.get('crypto_department_enabled') if mb is not None else None)):formed=True
+                    # Summed as saved in the files; a fractional level value is not cut per level.
+                    strength+=cs or 0
+                    decrypt+=dp or 0
+        def tidy(x):
+            x=round(x,4)
+            return int(x) if x==int(x) else x
+        out=dict(unread=unread,defaults=[])
+        for key,name,builtin in (('base','NIntel.CRYPTO_BASE_CRYPTO_POINTS_NEEDED',12000),('per_strength','NIntel.CRYPTO_POINTS_NEEDED_PER_STRENGTH',4250)):
+            v=gd.define_number(name) if gd is not None else None
+            if v is None:out['defaults'].append(name);v=builtin
+            out[key]=tidy(v)
+        known=c is not None and not unread
+        out.update(formed=formed if formed or known else None,strength=tidy(strength) if known else None,power=tidy(decrypt) if known else None,
+                   points=tidy(out['base']+strength*out['per_strength']) if known else None)
+        return out
+
+    def _country_crypto(self,c):
+        """(crypto_department_formed, crypto_strength, crypto_points, decryption_power) of a country from its
+        intelligence_agency/upgrades; None for a figure that cannot be derived (see _crypto_numbers)."""
+        n=self._crypto_numbers(c)
+        return n['formed'],n['strength'],n['points'],n['power']
 
     def intelligence(self,tag,c,limit=10):
         """Intelligence agency, completed and available upgrades, cryptology and active decryption targets,
         operatives, intel networks, operation tokens, running/finished/available operations, and intel on countries."""
         import math
         from .actions import MAX_FAILED,MAX_UNKNOWN,WORD,_context,_listed,_requirements,_rule_text
-        from .triggers import combine_and,evaluate
-        ia=c.block('intelligence_agency')
-        if ia is None:
+        ia_saved=c.block('intelligence_agency')
+        countries_list=[k for k,_ in named_children(self.root.block('countries'))]
+        my_idx=countries_list.index(tag) if tag in countries_list else None
+        # Networks of a country: the block keyed by its 0-based position in root/countries.
+        so=child(child(self.root.block('strategic_operatives'),'strategic_operative'),str(my_idx)) if my_idx is not None else None
+        if ia_saved is None and not blocks(so,'intel_network') and not any(x is not None for x in (c.block('intel'),child(c.block('tokens'),'operation_assets'),c.block('operations'),c.block('cryptology'))):
             return dict(layout_present=False,note='The save has no intelligence_agency block for this country.')
+        # Networks, tokens, operations and intel are saved outside the agency block: they are read without it.
+        ia=ia_saved if ia_saved is not None else Block('')
         gd=getattr(self,'game',None)
         u_defs=gd.index()['game_definition'] if gd is not None else {}
+        order={'yes':0,'unknown':1,'no':2}
         ups_b=ia.block('upgrades')
         completed_levels={k:int(number(v) or 0) for k,v in (ups_b.scalars().items() if ups_b is not None else ()) if number(v) and number(v)>0}
         completed=[]
@@ -2540,8 +3123,9 @@ class Intelligence:
         cur_up=ia.get('upgrade') or ia.get('current_upgrade')
         up_prog=number(ia.get('upgrade_progress')) if number(ia.get('upgrade_progress')) is not None else number(ia.get('current_upgrade_progress'))
         in_prog=dict(key=cur_up,name=gd.name(cur_up) or cur_up if gd else cur_up,progress_days=up_prog) if isinstance(cur_up,str) and cur_up else None
+        created=ia.get('is_created')
         avail_upgrades=[]
-        if gd is not None and u_defs:
+        if ia_saved is not None and gd is not None and u_defs:
             ctx=_context(self,tag,c)
             for uk,urec in u_defs.items():
                 if urec.get('folder')!='intelligence_agency_upgrades':continue
@@ -2549,8 +3133,16 @@ class Intelligence:
                 max_lvl=len(levels) or 1
                 cur_lvl=completed_levels.get(uk,0)
                 if cur_lvl>=max_lvl:continue
+                # The upgrade being worked on is upgrade_in_progress; it is not one that can be started.
+                if in_prog is not None and uk==cur_up:continue
                 reqs=_requirements(urec['block'].block('available'),ctx,keep_from=True)
-                ready=combine_and([r for _,r in reqs])
+                # The upgrade's own rule is not all the game asks: without an agency, or while the agency
+                # works on another upgrade (it does one at a time), none can be started.
+                failed=[_rule_text(e) for e,r in reqs if r is False];unknown=[_rule_text(e) for e,r in reqs if r is None]
+                if in_prog is not None:failed.insert(0,f'another upgrade is in progress ({cur_up})')
+                if created=='no':failed.insert(0,'the agency is not created')
+                elif created!='yes':unknown.insert(0,'is_created is not saved for this agency')
+                ready=False if failed else (None if unknown else True)
                 nxt_lb=levels[cur_lvl] if cur_lvl<len(levels) else Block('')
                 mdp=urec['block'].block('modifiers_during_progress')
                 civ_cost=number(nxt_lb.get('civilian_factory_cost')) or (number(mdp.get('civilian_factory_use')) if mdp is not None else None)
@@ -2558,43 +3150,57 @@ class Intelligence:
                 mods={k:v for k,v in ((l_mod.scalars().items() if l_mod is not None else ()) or nxt_lb.scalars().items()) if k!='civilian_factory_cost'}
                 row=dict(key=uk,name=gd.name(uk) or uk,branch=urec.get('category'),next_level=cur_lvl+1,max_level=max_lvl,ready=WORD[ready],civilian_factory_cost=civ_cost)
                 if mods:row['effects']=mods
-                _listed(row,'failed',[_rule_text(e) for e,r in reqs if r is False],MAX_FAILED)
+                _listed(row,'failed',failed,MAX_FAILED)
+                _listed(row,'unknown',unknown,MAX_UNKNOWN)
                 avail_upgrades.append(row)
-            order={'yes':0,'unknown':1,'no':2}
             avail_upgrades.sort(key=lambda r:(order.get(r['ready'],1),r.get('civilian_factory_cost') or 99,r['key']))
-        agency=dict(
-            is_created=ia.get('is_created')=='yes',
-            name=ia.get('name'),
-            defense=number(ia.get('defense')),
-            operative_slots=dict(usable=number(ia.get('usable_operative_slots')),max=number(ia.get('max_operative_count'))),
-            completed_upgrades_count=len(completed),
-            completed_upgrades=completed,
-            upgrade_in_progress=in_prog,
-            available_upgrades=avail_upgrades[:max(limit,15)] if avail_upgrades else None,
-        )
-        formed,my_str,my_pts,my_dec=self._country_crypto(c)
+        def cut(total,returned):
+            # Beside a list that stays a plain list: the marker the answer's lists_cut is built from.
+            return dict(total=total,returned=returned,truncated=True) if total>returned else None
+        agency=None
+        if ia_saved is not None:
+            agency=dict(
+                is_created=created=='yes',
+                name=ia.get('name'),
+                defense=number(ia.get('defense')),
+                operative_slots=dict(usable=number(ia.get('usable_operative_slots')),max=number(ia.get('max_operative_count'))),
+                completed_upgrades_count=len(completed),
+                completed_upgrades=completed,
+                upgrade_in_progress=in_prog,
+                available_upgrades=avail_upgrades[:limit] if avail_upgrades else None,
+                available_upgrades_cut=cut(len(avail_upgrades),len(avail_upgrades[:limit])),
+            )
+        mine=self._crypto_numbers(c)
+        my_dec=mine['power']
         cr=ia.block('cryptology') or c.block('cryptology')
         targets_b=cr.block('targets') if cr is not None else None
         t_blocks=(blocks(targets_b,'target')+[e.value for e in targets_b.entries() if e.key is None and isinstance(e.value,Block)]) if targets_b is not None else []
-        targets=[]
+        targets=[];unread=set(mine['unread'])
         for tb in t_blocks:
             ttag=tb.get('target')
             if not isinstance(ttag,str):continue
-            tc=child(self.root.block('countries'),ttag)
-            _,t_str,t_pts,_=self._country_crypto(tc)
-            prog=number(tb.get('amount')) if number(tb.get('amount')) is not None else (number(tb.get('progress')) or 0)
+            theirs=self._crypto_numbers(child(self.root.block('countries'),ttag))
+            unread.update(theirs['unread'])
+            t_str,t_pts=theirs['strength'],theirs['points']
+            # Progress the save does not hold is unknown, not zero points.
+            prog=number(tb.get('amount')) if number(tb.get('amount')) is not None else number(tb.get('progress'))
             active=tb.get('decryption')=='yes' or tb.get('active')=='yes'
-            pct=round(min(100.0,prog/t_pts*100.0),1) if t_pts>0 else None
-            rem=max(0.0,t_pts-prog)
-            days_left=math.ceil(rem/my_dec) if active and my_dec>0 and rem>0 else (0 if rem<=0 else None)
+            known=prog is not None and t_pts is not None
+            pct=round(min(100.0,prog/t_pts*100.0),1) if known and t_pts>0 else None
+            rem=max(0.0,t_pts-prog) if known else None
+            days_left=None if rem is None else (0 if rem<=0 else (math.ceil(rem/my_dec) if active and my_dec is not None and my_dec>0 else None))
             targets.append(dict(target=ttag,target_name=self.country_name(ttag),active=active,progress_points=prog,target_crypto_strength=t_str,target_crypto_points=t_pts,progress_pct=pct,estimated_days_left=days_left))
-        cryptology=dict(
-            crypto_department_formed=formed,
-            crypto_strength=my_str,
-            crypto_points=my_pts,
-            decryption_power=my_dec,
-            targets=targets,
-        )
+        cryptology=None
+        if ia_saved is not None or cr is not None:
+            cryptology=dict(
+                crypto_department_formed=mine['formed'],
+                crypto_strength=mine['strength'],
+                crypto_points=mine['points'],
+                decryption_power=my_dec,
+                targets=targets,
+            )
+            if unread:
+                cryptology['note']=('The game files were not read' if gd is None else 'The game files do not define '+', '.join(sorted(unread)))+': what completed upgrades give is unknown, so crypto_strength, decryption_power, crypto_points and the progress figures built on them are left out for a country that completed one.'
         op_names={}
         active_ops=[]
         for op in ia.blocks('operative'):
@@ -2602,12 +3208,13 @@ class Intelligence:
             oname=op.get('name')
             if oid is not None and oname:op_names[oid]=oname
             traits=[str(x) for x in bare(op.block('traits'))]
-            m_val=op.get('mission')
-            m_kind,m_target=(m_val,None) if isinstance(m_val,str) else (None,None)
-            if isinstance(m_val,Block):
-                for mk,mb in m_val.children():
+            # Saved as mission=<kind> or as mission={ <kind>={ target=TAG } }.
+            m_blk=op.block('mission')
+            m_kind,m_target=(op.get('mission'),None) if isinstance(op.get('mission'),str) else (None,None)
+            if m_blk is not None:
+                for mk,mb in m_blk.children():
                     m_kind=mk
-                    m_target=mb.get('target') if isinstance(mb,Block) else None
+                    m_target=mb.get('target')
                     break
             row=dict(id=oid,name=oname,skill=number(op.get('skill')),traits=traits,trait_names=[gd.name(t) or t for t in traits] if gd else None,nationalities=[str(x) for x in bare(op.block('nationalities'))],state=op.get('state'),mission=m_kind,mission_target=m_target)
             op_ref=identifier(op.block('operation'))
@@ -2619,38 +3226,34 @@ class Intelligence:
         for op in rec_blocks:
             traits=[str(x) for x in bare(op.block('traits'))]
             rec_ops.append(dict(id=identifier(op.block('id')),name=op.get('name'),skill=number(op.get('skill')),traits=traits,trait_names=[gd.name(t) or t for t in traits] if gd else None,nationalities=[str(x) for x in bare(op.block('nationalities'))]))
-        countries_list=[k for k,_ in named_children(self.root.block('countries'))]
-        my_idx=countries_list.index(tag) if tag in countries_list else None
         networks=[]
         net_by_target={}
-        if my_idx is not None:
-            so_root=child(self.root.block('strategic_operatives'),'strategic_operative')
-            so=child(so_root,str(my_idx))
-            if (so is None or so.block('intel_network') is None) and child(so_root,str(my_idx+1)) is not None and child(so_root,str(my_idx+1)).block('intel_network') is not None and len(countries_list)<=5:
-                so=child(so_root,str(my_idx+1))
-            for net in blocks(so,'intel_network'):
-                ttag=net.get('target')
-                inner=net.block('intel_network')
-                sids=bare(net.block('states')) or (bare(inner.block('state_id')) if inner is not None else [])
-                uids=[identifier(u) for u in blocks(net.block('units'),'id') if identifier(u) is not None]
-                for e in ((net.block('operatives') if net is not None else None) or Block('')).entries():
-                    if e.key is None and isinstance(e.value,Block):
-                        for sub in e.value.entries():
-                            if sub.key is None and isinstance(sub.value,Block) and identifier(sub.value) is not None:
-                                uids.append(identifier(sub.value))
-                str_vals=[number(x) for x in (bare(inner.block('strength')) if inner is not None else ()) if number(x) is not None]
-                strength=round(number(net.get('strength')) if number(net.get('strength')) is not None else (max(str_vals) if str_vals else 0.0),1)
-                if isinstance(ttag,str):
-                    net_by_target[ttag]=max(net_by_target.get(ttag,0.0),strength)
-                quiet=net.get('quiet')=='yes' or ('yes' in [str(x) for x in (bare(inner.block('sub_network_is_quiet')) if inner is not None else ())])
-                networks.append(dict(target=ttag,target_name=self.country_name(ttag) if ttag else None,strength=strength,quiet=quiet,states=[self.state_label(s) for s in sids],operative_ids=uids,operatives=[op_names.get(u,u) for u in uids]))
+        for net in blocks(so,'intel_network'):
+            ttag=net.get('target')
+            inner=net.block('intel_network')
+            sids=bare(net.block('states')) or (bare(inner.block('state_id')) if inner is not None else [])
+            uids=[identifier(u) for u in blocks(net.block('units'),'id') if identifier(u) is not None]
+            for e in ((net.block('operatives') if net is not None else None) or Block('')).entries():
+                if e.key is None and isinstance(e.value,Block):
+                    for sub in e.value.entries():
+                        if sub.key is None and isinstance(sub.value,Block) and identifier(sub.value) is not None:
+                            uids.append(identifier(sub.value))
+            str_vals=[number(x) for x in (bare(inner.block('strength')) if inner is not None else ()) if number(x) is not None]
+            # A network saved without a strength has an unknown strength, not 0.
+            saved=number(net.get('strength')) if number(net.get('strength')) is not None else (max(str_vals) if str_vals else None)
+            strength=round(saved,1) if saved is not None else None
+            if isinstance(ttag,str):
+                known=[x for x in (net_by_target.get(ttag),strength) if x is not None]
+                net_by_target[ttag]=max(known) if known else None
+            quiet=net.get('quiet')=='yes' or ('yes' in [str(x) for x in (bare(inner.block('sub_network_is_quiet')) if inner is not None else ())])
+            networks.append(dict(target=ttag,target_name=self.country_name(ttag) if ttag else None,strength=strength,quiet=quiet,states=[self.state_label(s) for s in sids],operative_ids=uids,operatives=[op_names.get(u,u) for u in uids]))
         tok_b=child(c.block('tokens'),'operation_assets')
         tokens={}
         for ttag,b in named_children(tok_b):
             toks=[str(x) for x in (bare(b.block('tokens')) or bare(b))]
             if toks:tokens[ttag]=[dict(key=t,name=gd.name(t) or t if gd else t) for t in toks]
         ops_b=c.block('operations')
-        running_ops=[]
+        running_ops=[];on_operation=set()
         for e in ((ops_b.block('running') if ops_b is not None else None) or Block('')).entries():
             if not isinstance(e.value,Block):continue
             rb=e.value
@@ -2661,6 +3264,7 @@ class Intelligence:
                 if sl.key is None and isinstance(sl.value,Block) and sl.value.block('operative') is not None:
                     uid=identifier(sl.value.block('operative'))
                     if uid is not None:uids.append(uid)
+            on_operation.update(uids)
             running_ops.append(dict(id=identifier(rb.block('id')),type=otype,name=gd.name(otype) or otype if gd and otype else otype,target=ttag,target_name=self.country_name(ttag) if ttag else None,progress=number(rb.get('progress')),state=rb.get('state'),days=number(rb.get('duration')) or number(rb.get('days')),start_date=rb.get('date'),phases=[str(x) for x in bare(rb.block('phases'))] or None,operatives=[op_names.get(u,u) for u in uids]))
         finished_ops=[]
         for e in ((ops_b.block('finished') if ops_b is not None else None) or Block('')).entries():
@@ -2670,40 +3274,65 @@ class Intelligence:
                 otype=fb.get('type');ttag=fb.get('target')
                 finished_ops.append(dict(type=otype,name=gd.name(otype) or otype if gd and otype else otype,target=ttag,target_name=self.country_name(ttag) if ttag else None,last_execution_date=fb.get('last_Execution_date') or fb.get('last_execution_date')))
             elif e.key:
-                otype=e.key
-                b_vals=bare(fb)
-                for i in range(0,len(b_vals)-1,2):
-                    ttag=str(b_vals[i]);cnt=number(b_vals[i+1])
-                    finished_ops.append(dict(type=otype,name=gd.name(otype) or otype if gd else otype,target=ttag,target_name=self.country_name(ttag),times_completed=int(cnt) if cnt is not None else 1))
-        avail_ops={}
+                # <operation>={ TAG count TAG count ... }: a row per target. Only a number after a tag is its
+                # count; a target without one keeps its row, and any other value is kept as saved_value.
+                otype=e.key;row=None
+                for v in bare(fb):
+                    if isinstance(v,str) and (v in countries_list or TAG.fullmatch(v)):
+                        row=dict(type=otype,name=gd.name(otype) or otype if gd else otype,target=v,target_name=self.country_name(v))
+                        finished_ops.append(row)
+                    elif row is not None and number(v) is not None and 'times_completed' not in row and 'saved_value' not in row:row['times_completed']=int(v)
+                    elif row is not None:row.setdefault('saved_value',v)
+        avail_ops={};ops_rows_cut={};targets_with_rows=0
         if gd is not None and u_defs:
             ctx=_context(self,tag,c)
-            target_tags=list(dict.fromkeys(list(net_by_target)+list(tokens)))
-            for ttag in target_tags[:6]:
-                net_str=net_by_target.get(ttag,0.0)
+            # An operative that is captured or already on an operation cannot be sent on another one.
+            free_ops=[o for o in active_ops if o.get('state')!='captured' and 'operation_id' not in o and o['id'] not in on_operation]
+            busy=len(active_ops)-len(free_ops)
+            # A target without a network block has no network (0) when the save lists networks at all.
+            no_network=0.0 if self.root.block('strategic_operatives') is not None else None
+            for ttag in dict.fromkeys(list(net_by_target)+list(tokens)):
+                net_str=net_by_target.get(ttag,no_network)
                 held_toks={x['key'] for x in tokens.get(ttag,[])}
+                # In an operation's rules ROOT is the country that runs it and FROM the target.
+                tctx=dict(ctx,from_country=ttag)
                 t_rows=[]
                 for ok_key,orec in u_defs.items():
                     if orec.get('folder')!='operations':continue
                     ob=orec['block']
                     req_net=number(ob.get('network_strength'))
                     if req_net is None or ob.get('operatives') is None:continue
-                    if evaluate(ob.block('allowed'),ctx) is False:continue
+                    # allowed and visible decide whether the operation is offered; available whether it can start.
+                    offered=_requirements(ob.block('allowed'),tctx,keep_from=True)+_requirements(ob.block('visible'),tctx,keep_from=True)
+                    if any(r is False for _,r in offered):continue
+                    reqs=_requirements(ob.block('available'),tctx,keep_from=True)
                     req_ops=int(number(ob.get('operatives')) or 1)
                     req_toks=[str(x) for x in bare(ob.block('required_tokens'))]
                     missing_toks=[t for t in req_toks if t not in held_toks]
-                    failed=[]
-                    if net_str<req_net:failed.append(f'network_strength {net_str} < {req_net}')
-                    if len(active_ops)<req_ops:failed.append(f'operatives {len(active_ops)} < {req_ops}')
+                    failed=[];unknown=[]
+                    weak=net_str is not None and net_str<req_net
+                    if weak:failed.append(f'network_strength {net_str} < {req_net}')
+                    elif net_str is None:unknown.append(f'network_strength is not saved (needs {req_net})')
+                    if len(free_ops)<req_ops:failed.append(f'free operatives {len(free_ops)} < {req_ops}'+(f' ({busy} captured or on an operation)' if busy else ''))
                     if missing_toks:failed.append(f'missing tokens: {", ".join(missing_toks)}')
-                    ready='yes' if not failed else 'no'
-                    if ready=='no' and missing_toks and net_str<req_net:continue
+                    failed+=[_rule_text(x) for x,r in reqs if r is False]
+                    unknown+=[_rule_text(x) for x,r in reqs+offered if r is None]
+                    ready='no' if failed else ('unknown' if unknown else 'yes')
+                    if ready=='no' and missing_toks and weak:continue
                     row=dict(key=ok_key,name=gd.name(ok_key) or ok_key,ready=ready,network_strength_needed=req_net,operatives_needed=req_ops,days=number(ob.get('days')))
                     if req_toks:row['required_tokens']=req_toks
-                    if failed:row['failed']=failed
+                    _listed(row,'failed',failed,MAX_FAILED)
+                    _listed(row,'unknown',unknown,MAX_UNKNOWN)
+                    # Parts of the definition this reader does not check (the equipment cost, which target or state may be picked).
+                    skipped=[k for k in ('equipment','selection_target','selection_target_state') if any(x.key==k for x in ob.entries())]
+                    if skipped:row['not_evaluated']=skipped
                     t_rows.append(row)
-                t_rows.sort(key=lambda r:(r['ready']!='yes',r.get('network_strength_needed') or 0,r['key']))
-                if t_rows:avail_ops[ttag]=t_rows[:limit]
+                t_rows.sort(key=lambda r:(order[r['ready']],r.get('network_strength_needed') or 0,r['key']))
+                if t_rows:
+                    targets_with_rows+=1
+                    if len(avail_ops)<limit:
+                        avail_ops[ttag]=t_rows[:limit]
+                        if len(t_rows)>limit:ops_rows_cut[ttag]=cut(len(t_rows),limit)
         enemies=self.enemies_of(tag)
         intel_rows=[]
         intel_b=c.block('intel')
@@ -2728,36 +3357,76 @@ class Intelligence:
                 if len(vals)==4 and any(v and v>0 for v in vals):
                     intel_rows.append(dict(tag=other,name=self.country_name(other),at_war=other in enemies,civilian=round(vals[0] or 0,1),army=round(vals[1] or 0,1),navy=round(vals[2] or 0,1),airforce=round(vals[3] or 0,1)))
         intel_rows.sort(key=lambda r:(not r['at_war'],-(r['civilian']+r['army']+r['navy']+r['airforce']),r['tag']))
-        return dict(
+        def define_text(key,name):
+            # The value that was used, and whether it is the installed one.
+            return f'{name} ({mine[key]})' if name not in mine['defaults'] else f'{name} ({mine[key]}, the built-in default: the define was not read from the game files)'
+        derived='crypto_strength and decryption_power are summed from completed upgrades in common/intelligence_agency_upgrades' if gd is not None else 'without the game files what completed upgrades give is unknown, so crypto_strength and decryption_power are left out for a country that completed one'
+        out=dict(
             layout_present=True,
             agency=agency,
             cryptology=cryptology,
             operatives=dict(active=active_ops,recruitable=rec_ops),
             networks=networks,
             tokens=tokens,
-            operations=dict(running=running_ops,finished=finished_ops,available_by_target=avail_ops or None),
+            operations=dict(running=running_ops,finished=finished_ops,available_by_target=avail_ops or None,available_by_target_cut=cut(targets_with_rows,len(avail_ops)),available_by_target_rows_cut=ops_rows_cut or None),
             intel_on_countries=bounded(intel_rows,limit),
-            evidence='country/intelligence_agency (upgrades, operative, recruitment), country/cryptology, root/strategic_operatives/strategic_operative/<country_index>/intel_network, country/tokens/operation_assets, country/operations, and country/intel (1-based index into root/countries). crypto_strength and decryption_power are summed from completed upgrades in common/intelligence_agency_upgrades; crypto_points = NIntel.CRYPTO_BASE_CRYPTO_POINTS_NEEDED (12000) + crypto_strength x NIntel.CRYPTO_POINTS_NEEDED_PER_STRENGTH (4250).',
+            evidence='country/intelligence_agency (upgrades, operative, recruitment), country/cryptology, root/strategic_operatives/strategic_operative/<country_index>/intel_network (0-based position in root/countries), country/tokens/operation_assets, country/operations, and country/intel (1-based index into root/countries). '
+                     +derived+'; crypto_points = '+define_text('base','NIntel.CRYPTO_BASE_CRYPTO_POINTS_NEEDED')+' + crypto_strength x '+define_text('per_strength','NIntel.CRYPTO_POINTS_NEEDED_PER_STRENGTH')+'. '
+                     'ready on an upgrade or operation: yes = every checked requirement met, no = see failed, unknown = see unknown; not_evaluated = parts of the definition that are not checked; a *_cut entry = total and returned of a list cut at limit.',
         )
+        if ia_saved is None:
+            out['note']='The save has no intelligence_agency block for this country, so the agency, its upgrades and its operatives are not reported; networks, tokens, operations and intel are saved in other blocks and are.'
+        return out
+
+    def _active_wars(self):
+        """War rosters in save order, including records under root diplomacy."""
+        if hasattr(self, '_active_war_rows'):
+            return self._active_war_rows
+        rows = []
+        seen = set()
+        for block in self.root.blocks('active_war') + blocks(self.root.block('diplomacy'), 'active_war'):
+            attackers = tuple(dict.fromkeys(t for t in bare(block.block('attackers')) if isinstance(t, str)))
+            defenders = tuple(dict.fromkeys(t for t in bare(block.block('defenders')) if isinstance(t, str)))
+            name, start = block.get('name'), block.get('start_date')
+            identity = (name, start, frozenset(attackers), frozenset(defenders))
+            if identity not in seen:
+                seen.add(identity)
+                rows.append(dict(name=name, start_date=start, main_attacker=block.get('original_attacker'),
+                                 attackers=attackers, defenders=defenders))
+        self._active_war_rows = rows
+        return rows
+
+    @staticmethod
+    def _has_war_sides(war):
+        return bool(war['attackers'] and war['defenders'] and set(war['attackers']).isdisjoint(war['defenders']))
 
     def war_relations(self):
-        """Every bilateral war_relation in the save, deduplicated by endpoints and start.
-
-        1.19 saves keep no grouped active_war block; each pair is stored once, in the
-        block of the country listed as `first`. Reading only the player's own
-        relations therefore misses wars initiated by other countries."""
-        if getattr(self,'_war_relations',None) is not None:return self._war_relations
-        edges={}
-        for _,c in named_children(self.root.block('countries')):
-            for _,r in named_children(child(c.block('diplomacy'),'active_relations')):
-                for w in r.blocks('war_relation'):
-                    a,b=w.get('first'),w.get('second')
-                    if not isinstance(a,str) or not isinstance(b,str):continue
-                    key=(a,b,w.get('start_date'))
-                    if key not in edges:
-                        edges[key]=dict(first=a,second=b,start_date=w.get('start_date'),first_casualties=number(w.get('first_casualties')),second_casualties=number(w.get('second_casualties')),first_instigator=w.get('first_was_instigator')=='yes')
-        self._war_relations=list(edges.values())
-        return self._war_relations
+        """Known bilateral records plus opposing pairs established by active war rosters."""
+        if hasattr(self, '_war_relations'):
+            return self._war_relations
+        edges = []
+        for (a, b, start), row in self._war_relation_records().items():
+            flag = row.get('first_was_instigator')
+            edges.append(dict(first=a, second=b, start_date=start,
+                              first_casualties=number(row.get('first_casualties')),
+                              second_casualties=number(row.get('second_casualties')),
+                              first_instigator=(flag == 'yes') if flag in ('yes', 'no') else None))
+        seen = {frozenset((edge['first'], edge['second'])) for edge in edges}
+        for war in self._active_wars():
+            if not self._has_war_sides(war):
+                continue
+            for a in war['attackers']:
+                for b in war['defenders']:
+                    pair = frozenset((a, b))
+                    if pair in seen:
+                        continue
+                    seen.add(pair)
+                    # A war roster identifies opponents; it does not allocate casualties or
+                    # say which country declared each bilateral war.
+                    edges.append(dict(first=a, second=b, start_date=None, first_casualties=None,
+                                      second_casualties=None, first_instigator=None))
+        self._war_relations = edges
+        return edges
 
     def subject_naming(self):
         # {subject tag: (overlord tag, autonomy level)} from the saved puppet relations, read once per save.
@@ -2778,7 +3447,10 @@ class Intelligence:
         # A subject takes the name the game texts give it under its overlord, most specific first:
         # <TAG>_<OVERLORD>_<ideology>_autonomy_<level>, ..._autonomy_<level>, ..._<ideology>_subject, ..._subject.
         subject=self.subject_naming().get(str(tag)) if c is not None else None
-        for base in ([c.get('cosmetic_tag')] if c is not None and c.get('cosmetic_tag') else [])+[str(tag)]:
+        # A dynamic country (D01, a civil-war side) has no texts of its own: after its cosmetic tag and its own
+        # tag, the tag it split from (original_tag) names it, with its own ruling ideology.
+        origin=c.get('original_tag') if c is not None else None
+        for base in ([c.get('cosmetic_tag')] if c is not None and c.get('cosmetic_tag') else [])+[str(tag)]+([origin] if isinstance(origin,str) and origin and origin!=str(tag) else []):
             keys=[]
             if subject:
                 ovl,level=subject
@@ -2827,7 +3499,7 @@ class Intelligence:
                 bb=b.block('buildings') if isinstance(b,Block) else None
                 if bb is None or not str(k).isdigit():continue
                 row={}
-                for name in ('supply_node','rail_way','naval_base','air_base','naval_supply_hub','naval_headquarters'):
+                for name in ('supply_node','rail_way','naval_base'):
                     x=bb.block(name)
                     if x is not None and number(x.get('level')):
                         row[name]=(int(number(x.get('level'))),int(number(x.get('healthy_levels')) if number(x.get('healthy_levels')) is not None else number(x.get('level'))))
@@ -2836,20 +3508,21 @@ class Intelligence:
         return self._pbuild
 
     def province_links(self):
-        m=self.require_map()
-        if getattr(m,'_padj',None) is None:
-            adj={}
-            for a,b,kind in m.links:
-                adj.setdefault(a,set()).add(b);adj.setdefault(b,set()).add(a)
-            m._padj=adj
-        return m._padj
+        # The map builds this adjacency (crossable links only) before it reports itself available.
+        return self.require_map()._padj
+
+    # How far supply_network looks for a hub or port of the player's side, in land-province steps.
+    SUPPLY_SEARCH_STEPS=14
 
     def supply_network(self,tag,ids=(),limit=10):
         # Supply hubs, railways and ports around the player's armies, from saved province
         # buildings and the game map. Reach is measured in land-province steps; the game's
         # own supply-flow calculation is not saved.
         tag,c=self.country(tag);m=self.require_map();ctrl=self.province_controllers();pb=self.province_buildings();adj=self.province_links()
-        friends=self.allies_of(tag);hostile=self.enemies_of(tag)
+        # Subjects and overlords count like faction members: borders() and the war tools already put them on the player's side.
+        friends=self.own_side(tag);hostile=self.enemies_of(tag)
+        # Without the root provinces block no hub, port or railway was read: those figures are unknown, not zero.
+        records=self.root.block('provinces') is not None
         def hub(p,kind):
             x=pb.get(p,{}).get(kind)
             return x if x and ctrl.get(p) in friends else None
@@ -2859,7 +3532,7 @@ class Intelligence:
             if ok<lvl:row['damaged_to']=ok
             if ctrl.get(p)!=tag:row['holder']=self.country_name(ctrl.get(p)) or ctrl.get(p)
             return row
-        def nearest(starts,kind,cap=14):
+        def nearest(starts,kind,cap=self.SUPPLY_SEARCH_STEPS):
             seen=set(starts);front=list(starts)
             for step in range(cap+1):
                 found=[p for p in front if hub(p,kind)]
@@ -2871,13 +3544,24 @@ class Intelligence:
                     for q in adj.get(p,()):
                         # Supply does not cross land the enemy holds: such provinces are not walked through.
                         if q not in seen and q not in m.sea and ctrl.get(q) not in hostile:seen.add(q);nxt.append(q)
+                if not nxt:
+                    # The land ran out before the limit: an island, or a pocket closed by enemy-held land.
+                    return dict(found=False,searched_steps=step,whole_area_searched=True)
                 front=nxt
-            return None
+            # Said outright: a dropped key would read as "unknown", and these are the armies worst off.
+            return dict(found=False,searched_steps=cap)
         capital_state=c.get('capital')
         capital_provs=set(m.provinces_of.get(capital_state,[])) if capital_state is not None else set()
-        def rail_link(start):
+        own_rail=lambda p:bool(pb.get(p,{}).get('rail_way')) and ctrl.get(p) in friends
+        rail_beside=lambda p:sum(1 for q in adj.get(p,()) if own_rail(q))
+        def rail_link(start,queued=False):
             # Is the hub on a rail network (adjacent provinces with railways, held by your
             # side) that reaches a friendly port or your capital? Indicator, not flow.
+            # A built hub is on the network only when the railway runs in its own province, the rule
+            # a port at the far end has to meet too. A queued hub may still be waiting for its last
+            # stretch of railway, so its walk also starts from a line beside it.
+            if not queued and start not in capital_provs and not own_rail(start):
+                return dict(connected=False,rail_in_province=False,rail_next_to=rail_beside(start))
             seen={start};front=[start];steps=0
             while front and steps<400 and len(seen)<5000:
                 for p in front:
@@ -2886,7 +3570,7 @@ class Intelligence:
                 nxt=[]
                 for p in front:
                     for q in adj.get(p,()):
-                        if q not in seen and pb.get(q,{}).get('rail_way') and ctrl.get(q) in friends:seen.add(q);nxt.append(q)
+                        if q not in seen and own_rail(q):seen.add(q);nxt.append(q)
                 front=nxt;steps+=1
             return dict(connected=False)
         def rail(provs):
@@ -2906,22 +3590,28 @@ class Intelligence:
                 states=Counter(m.state_of.get(p) for p in locs if m.state_of.get(p) is not None)
                 area=[p for sid in states for p in m.provinces_of.get(sid,[])]
                 cond=self.division_condition(members)
-                hubrow=nearest(set(locs),'supply_node')
-                if hubrow:
-                    hubrow['rail_link']=rail_link(hubrow['province'])
-                    # Distance per division: supply falls off with distance from a hub.
-                    per={}
-                    for p in set(locs):
-                        n=nearest({p},'supply_node');per[p]=n['steps'] if n else None
-                    far=[d for d in locs if per.get(d) is None or per[d]>4]
-                    hubrow['divisions_over_4_steps']=len(far)
-                    known=[per[d] for d in locs if per.get(d) is not None]
-                    if known:hubrow['max_steps']=max(known)
-                row=dict(army=g.get('name'),divisions=len(members),condition=cond,located_in=[self.state_name(s) for s,_ in states.most_common(3)],nearest_supply_hub=hubrow,nearest_port=nearest(set(locs),'naval_base'),rail_in_area=rail(area))
+                hubrow=port=area_rail=None
+                if records:
+                    hubrow=nearest(set(locs),'supply_node');port=nearest(set(locs),'naval_base');area_rail=rail(area)
+                    if 'steps' in hubrow:
+                        hubrow['rail_link']=rail_link(hubrow['province'])
+                        # Distance per division: supply falls off with distance from a hub.
+                        per={p:nearest({p},'supply_node').get('steps') for p in set(locs)}
+                        far=[d for d in locs if per.get(d) is None or per[d]>4]
+                        hubrow['divisions_over_4_steps']=len(far)
+                        known=[per[d] for d in locs if per.get(d) is not None]
+                        if known:hubrow['max_steps']=max(known)
+                    else:
+                        # No hub within reach of any division, so every one of them is over 4 steps from a hub.
+                        hubrow['divisions_over_4_steps']=len(locs)
+                row=dict(army=g.get('name'),divisions=len(members),condition=cond,located_in=[self.state_name(s) for s,_ in states.most_common(3)],nearest_supply_hub=hubrow,nearest_port=port,rail_in_area=area_rail)
                 armies.append(row)
         armies.sort(key=lambda a:a['condition'].get('avg_supply_pct',101))
         # armies stays a plain list (lowest supply first); armies_total is the full count.
-        out=dict(tag=tag,armies=armies[:limit],armies_total=len(armies),armies_truncated=True if len(armies)>limit else None)
+        # Without the country's units and theatres blocks no army was read: unknown, not an empty army list.
+        unit_data=c.block('units') is not None and c.block('theatres') is not None
+        out=dict(tag=tag,armies=armies[:limit] if unit_data else None,armies_total=len(armies) if unit_data else None,armies_truncated=True if len(armies)>limit else None)
+        if not unit_data:out['armies_note']='The save holds no units or theatres block for this country, so its armies are unknown, not none.'
         # Supply hubs in the construction queue: where, how far, and whether a railway
         # held by your side already reaches the province (rail_in_province / rail_next_to) and links it on.
         queued=[]
@@ -2932,12 +3622,12 @@ class Intelligence:
             sid=m.state_of.get(p)
             row=dict(state=self.state_name(sid) if sid else None,state_id=sid,province=p,progress_pct=ratio(b.get('produced'),b.get('cost'),100),priority=b.get('priority'))
             if self.queued_amount(b)==0:row['repair']=True
-            own_rail=pb.get(p,{}).get('rail_way')
-            row['rail_in_province']=bool(own_rail and ctrl.get(p) in friends)
-            row['rail_next_to']=sum(1 for q in adj.get(p,()) if pb.get(q,{}).get('rail_way') and ctrl.get(q) in friends)
-            link=rail_link(p)
-            if not row['rail_in_province'] and not row['rail_next_to']:link=dict(connected=False)
-            row['rail_link']=link
+            if records:
+                row['rail_in_province']=own_rail(p)
+                row['rail_next_to']=rail_beside(p)
+                link=rail_link(p,queued=True)
+                if not row['rail_in_province'] and not row['rail_next_to']:link=dict(connected=False)
+                row['rail_link']=link
             queued.append(row)
         out['supply_hubs_queued']=queued[:max(limit,10)]
         if len(queued)>len(out['supply_hubs_queued']):out['supply_hubs_queued_total']=len(queued)
@@ -2946,20 +3636,37 @@ class Intelligence:
             out['states']=[]
             for s in sids:
                 provs=m.provinces_of.get(s,[])
-                hubs_here=[describe(p,'supply_node') for p in provs if 'supply_node' in pb.get(p,{})]
-                ports_here=[describe(p,'naval_base') for p in provs if 'naval_base' in pb.get(p,{})]
-                # Counts are always given (0 = none built, not unknown), and the nearest hub of your side, which may
-                # stand in a neighbouring state.
-                row=dict(state=self.state_name(s),rail=rail(provs),supply_hubs=hubs_here,supply_hubs_count=len(hubs_here),
-                         supply_hubs_queued=[{k:v for k,v in q.items() if k not in ('state','state_id')} for q in queued if q['state_id']==s],
-                         ports=ports_here,ports_count=len(ports_here))
-                near=nearest(set(provs),'supply_node') if provs else None
-                if near:row['nearest_hub_of_your_side']=near
+                # A count of 0 means "none built" only when the buildings were read: not without province
+                # records, and not for a state the installed map lists no provinces for.
+                known=records and bool(provs)
+                hubs_here=[describe(p,'supply_node') for p in provs if 'supply_node' in pb.get(p,{})] if known else None
+                ports_here=[describe(p,'naval_base') for p in provs if 'naval_base' in pb.get(p,{})] if known else None
+                row=dict(state=self.state_name(s),rail=rail(provs) if known else None,supply_hubs=hubs_here,supply_hubs_count=len(hubs_here) if known else None,
+                         # The queue is placed by province: for a state without provinces on the map nothing can be said.
+                         supply_hubs_queued=[{k:v for k,v in q.items() if k not in ('state','state_id')} for q in queued if q['state_id']==s] if provs else None,
+                         ports=ports_here,ports_count=len(ports_here) if known else None)
+                if not provs:row['on_map']=False
+                # The nearest hub of your side may stand in a neighbouring state.
+                if known:row['nearest_hub_of_your_side']=nearest(set(provs),'supply_node')
                 out['states'].append(row)
-        hubs=[p for p,r in pb.items() if 'supply_node' in r and ctrl.get(p)==tag]
-        damaged=[p for p in hubs if pb[p]['supply_node'][1]<pb[p]['supply_node'][0]]
-        out['your_supply_hubs']=dict(count=len(hubs),damaged_count=len(damaged),damaged=[describe(p,'supply_node') for p in damaged[:10]])
-        out['evidence']='Saved province buildings (supply_node, rail_way, naval_base: level and undamaged level) and the installed map. steps = land provinces between the army and the nearest hub/port held by you or your faction, not counted through provinces an enemy holds (capitals also supply and are not counted). armies is cut to the limit, lowest supply first; armies_total is the full number. rail_link: whether that hub is joined by railway provinces held by your side to a friendly port or your capital (a hub without such a link gets little supply). rail_in_area covers the states the army stands in. states: supply_hubs_count/ports_count 0 = none built; nearest_hub_of_your_side = the hub held by you or your faction with the fewest land steps from the state (0 = inside it), also for an enemy state you plan to attack. Army supply % is the saved division value. supply_hubs_queued: supply hubs in your construction queue with province, progress and whether railway held by your side runs in or next to the province and links it to a port or your capital. The game\'s supply-flow and throughput are not saved; treat steps and rail levels as indicators.'
+        if records:
+            hubs=[p for p,r in pb.items() if 'supply_node' in r and ctrl.get(p)==tag]
+            damaged=[p for p in hubs if pb[p]['supply_node'][1]<pb[p]['supply_node'][0]]
+            out['your_supply_hubs']=dict(count=len(hubs),damaged_count=len(damaged),damaged=[describe(p,'supply_node') for p in damaged[:10]])
+        else:
+            out['province_records']=False
+            out['your_supply_hubs']=dict(known=False)
+            out['province_records_note']='This save holds no province records (no root provinces block), so supply hubs, ports and railways were not read: they are unknown, not zero. Army supply % and the construction queue are as saved.'
+        out['evidence']=('Saved province buildings (supply_node, rail_way, naval_base: level and undamaged level) and the installed map. Your side = you, your faction, your subjects and your overlord. '
+                         'steps = land provinces between the army and the nearest hub/port of your side, not counted through provinces an enemy holds (capitals also supply and are not counted). '
+                         f'The search stops after {self.SUPPLY_SEARCH_STEPS} land steps: found false with searched_steps = no hub/port of your side within that many steps, and divisions_over_4_steps then counts every division; '
+                         'whole_area_searched true = the land the army can reach without crossing enemy-held provinces (an island or a pocket) holds none at all. '
+                         'armies is cut to the limit, lowest supply first; armies_total is the full number. rail_link: whether that hub is joined by railway provinces held by your side to a friendly port or your capital '
+                         '(a hub without such a link gets little supply); the railway has to run in the hub\'s own province, otherwise connected is false with rail_in_province false and rail_next_to = the railway provinces of your side beside it. '
+                         'rail_in_area covers the states the army stands in. states: supply_hubs_count/ports_count 0 = none built; nearest_hub_of_your_side = the hub of your side with the fewest land steps from the state '
+                         '(0 = inside it), also for an enemy state you plan to attack. Hub, port and rail figures are left out (unknown, not 0) when the save holds no province records (province_records false) or the installed map lists no provinces for a state (on_map false). '
+                         'Army supply % is the saved division value. supply_hubs_queued: supply hubs in your construction queue with province, progress and whether railway held by your side runs in or next to the province and links it to a port or your capital. '
+                         'The game\'s supply-flow and throughput are not saved; treat steps and rail levels as indicators.')
         return out
 
     def resources(self,tag,resource='',limit=10):
@@ -2975,37 +3682,46 @@ class Intelligence:
         groups=[sc(x.value) for x in (r.block('to_use') or Block('')).entries() if isinstance(x.value,Block)]
         names=sorted(set(produced)|{k for g in groups for k in g}|set(imported))
         if resource:names=[n for n in names if resource in n]
-        prod_need=Counter()
+        # Each line record saves two figures: `amount` (what the line uses) and `need` (the part it does
+        # not get, which hoi4_get_production reports as the deficit). They are kept apart under the same names.
+        prod_use=Counter();prod_need=Counter()
         for kind in ('military_lines','naval_lines'):
             for b in blocks(c.block('production'),kind):
                 rb=b.block('resources')
                 cand=[x for _,x in rb.children()]+([rb] if rb is not None and rb.get('resource') is not None else []) if rb is not None else []
                 for x in cand:
-                    n=x.get('resource');a=number(x.get('amount'))
-                    if n and a:prod_need[str(n)]+=a
-        # Per-state producers (own origins) and givers (subjects' resource rights).
-        states={};givers={}
+                    n=x.get('resource');a=number(x.get('amount'));short=number(x.get('need'))
+                    if n and a:prod_use[str(n)]+=a
+                    # Present (also as 0) once a line saved a need for the resource; absent = not saved.
+                    if n and short is not None:prod_need[str(n)]+=max(short,0)
+        # Per-state producers (own origins) and givers (subjects' resource rights). Both lists show what
+        # arrives (saved amount x saved efficiency); the saved amounts are summed next to it for comparison.
+        states={};givers={};states_raw={};givers_raw={}
         def origins(block):
             for o in block.blocks('origin'):yield o,None
             for e in block.blocks('extra_resource_origin'):
                 for o in e.blocks('origin'):yield o,e.get('giver')
         for o,giver in origins(r):
             amounts=sc(o.block('resources'));eff=number(o.get('efficiency'))
-            if giver and giver!=tag:
-                g=givers.setdefault(giver,Counter())
-                for k,v in amounts.items():g[k]+=v*(eff if eff is not None else 1)
-            elif o.get('country')==tag and isinstance(o.get('state'),int):
-                st=states.setdefault(o.get('state'),Counter())
-                for k,v in amounts.items():st[k]+=v
+            if giver and giver!=tag:got,raw=givers.setdefault(giver,Counter()),givers_raw.setdefault(giver,Counter())
+            elif o.get('country')==tag and isinstance(o.get('state'),int):got,raw=states.setdefault(o.get('state'),Counter()),states_raw.setdefault(o.get('state'),Counter())
+            else:continue
+            for k,v in amounts.items():
+                got[k]+=v*(eff if eff is not None else 1);raw[k]+=v
+        def delivered(table,raw,key,n):
+            # amount_before_efficiency only where efficiency changed the figure.
+            amount,before=round(table[key][n],1),round(raw[key][n],1)
+            return dict(amount=amount,amount_before_efficiency=before if before!=amount else None)
         imp_deals,exp_deals=self.trade_deals(tag)
         ledger=[]
         for n in names:
             g=[x.get(n,0) for x in groups]
             row=dict(resource=n,produced=figure('produced',produced,n),export_quota=figure('to_export',to_export,n),exported=figure('exported',exported,n,1),imported=figure('imported',imported,n,1),net=round(sum(g),1) if g else None)
-            if prod_need.get(n):row['production_lines_need']=round(prod_need[n],1)
+            if prod_use.get(n):row['production_lines_use']=round(prod_use[n],1)
+            if n in prod_need:row['production_lines_need']=round(prod_need[n],1)
             if len(g)==3:row['to_use']=dict(after_export=g[0],other=g[1],production=g[2])
             elif g:row['to_use_groups']=g
-            subjects=[dict(tag=t,name=self.country_name(t),amount=round(v[n],1)) for t,v in sorted(givers.items(),key=lambda x:-x[1].get(n,0)) if v.get(n)]
+            subjects=[dict(tag=t,name=self.country_name(t),**delivered(givers,givers_raw,t,n)) for t,v in sorted(givers.items(),key=lambda x:-x[1].get(n,0)) if v.get(n)]
             row['from_subjects']=subjects[:5]
             producers=sorted(((sid,v[n]) for sid,v in states.items() if v.get(n)),key=lambda x:-x[1]);top=producers[:limit]
             # Both lists are cut; the full sizes are given when rows were left out.
@@ -3019,13 +3735,13 @@ class Intelligence:
                            **({'convoy_efficiency':d['convoy_efficiency']} if d['convoy_efficiency'] is not None and d['convoy_efficiency']<1 else {})} for d in mine[:8]]
                 if len(mine)>8:row[key+'_count']=len(mine)
             row['top_states']=[]
-            for sid,amt in top:
-                s=self.state(sid);entry=dict(state=s.get('name') or sid,amount=amt,infra=s.get('infra'))
+            for sid,_ in top:
+                s=self.state(sid);entry=dict(state=s.get('name') or sid,**delivered(states,states_raw,sid,n),infra=s.get('infra'))
                 if s.get('owner') not in (None,tag):entry.update(occupied=True,factories_allowed=False)
-                try:
-                    slots=self.building_slots(sid,tag)
-                    if slots:entry['free_slots']=slots.get('free')
-                except Exception:pass
+                # free_slots is an extra: game files that cannot be read must not cost the whole ledger.
+                try:slots=self.building_slots(sid,tag)
+                except CopilotError:slots=None
+                if slots:entry['free_slots']=slots.get('free')
                 row['top_states'].append(entry)
             ledger.append(row)
         ledger.sort(key=lambda x:(x['net'] is None,x['net'] or 0))
@@ -3034,7 +3750,7 @@ class Intelligence:
         if imp_deals is not None:
             deals=dict(imports_count=len(imp_deals),import_factories=int(sum(d['factories'] or 0 for d in imp_deals)),exports_count=len(exp_deals),
                        export_units=round(sum(d['delivered'] or 0 for d in exp_deals),1))
-        return dict(tag=tag,trade_law=law,trade_deals=deals,resources=ledger,evidence='country/resources: produced = total from controlled states (after compliance/efficiency as saved); export_quota = to_export set by the trade law (e.g. limited_exports 25 %), exported = actually sold; to_use.after_export = produced − quota, to_use.production = consumption of production lines (matches their need), to_use.other = other saved consumption (source not identified); net = sum of to_use, negative = deficit. A figure is left out when the save holds no block for it (unknown, not 0). imported_from / exported_to: the trade deals as saved (each exporter keeps one export record per deal): the other country, the units delivered and the civilian factories the buyer pays (factories); convoy_efficiency below 1 when convoys are lost. trade_deals.import_factories is the "Trade imports" line of the construction panel; top_states from your origin records with infrastructure and free building slots.')
+        return dict(tag=tag,trade_law=law,trade_deals=deals,resources=ledger,evidence='country/resources: produced = total from controlled states (after compliance/efficiency as saved); export_quota = to_export set by the trade law (e.g. limited_exports 25 %), exported = actually sold; to_use.after_export = produced − quota, to_use.production = consumption of production lines, to_use.other = other saved consumption (source not identified); net = sum of to_use, negative = deficit. production_lines_use = the sum of the saved amount of your military and naval lines (what they use, matches to_use.production); production_lines_need = the sum of their saved need, the part they do not get, the same figure hoi4_get_production shows per line and as resource_deficits (0 = the lines save a need of 0, absent = no need saved). A figure is left out when the save holds no block for it (unknown, not 0). imported_from / exported_to: the trade deals as saved (each exporter keeps one export record per deal): the other country, the units delivered and the civilian factories the buyer pays (factories); convoy_efficiency below 1 when convoys are lost. trade_deals.import_factories is the "Trade imports" line of the construction panel; top_states from your origin records with infrastructure and free building slots. amount in top_states and from_subjects = the saved amount of the origin records x their saved efficiency; amount_before_efficiency is added where the two differ.')
 
     def country_wargoals(self,tag,c):
         # 1.19 keeps a country's held wargoals in diplomacy/wargoals (keyed by type).
@@ -3076,6 +3792,24 @@ class Intelligence:
         enemy_lost=numbers_sum(e['second_casualties'] if e['first'] in own else e['first_casualties'] for e in pairs)
         return dict(your_side=sorted(own),enemies=sorted(enemies),your_side_losses=own_lost,enemy_losses=enemy_lost,note='Totals over the saved bilateral wars between your faction and subjects and everyone at war with them, as the in-game War Summary counts them. Bilateral totals run from the first war between two countries, so a war joined later can include earlier losses (e.g. Poland 1939).')
 
+    AUTONOMY_EFFECTS_SHOWN=8
+    # The explanations inside an autonomy object; they read the same for every subject.
+    AUTONOMY_NOTE_KEYS=('note','effects_note')
+
+    @staticmethod
+    def notes_once(rows,field,keys):
+        """Take explanations that read the same in every row out of rows[i][field] and return them
+        once, as {key: text}, for the top of the answer. The objects are replaced by copies:
+        some of them are cached per save and are also shown whole elsewhere."""
+        shared={}
+        for row in rows:
+            obj=row.get(field)
+            if not isinstance(obj,dict):continue
+            for k in keys:
+                if isinstance(obj.get(k),str):shared.setdefault(k,obj[k])
+            row[field]={k:v for k,v in obj.items() if k not in shared or v!=shared[k]}
+        return shared
+
     def autonomy(self,tag):
         # country/diplomacy/autonomy_state: progress, current/previous/next level and path,
         # plus the effects pushing it; levels' min_freedom_level from common/autonomous_states.
@@ -3092,17 +3826,23 @@ class Intelligence:
         cur,nxt=level(out['current']),level(out.get('next'))
         if cur:out['current_min_freedom_level']=cur.get('min_freedom_level')
         if nxt:out['next_min_freedom_level']=nxt.get('min_freedom_level')
-        eff=[dict(desc=self.game.name(e.get('desc')) if self.game is not None and e.get('desc') else e.get('desc'),value=number(e.get('value')),since=e.get('date')) for e in a.blocks('effect')]
+        # A key the installed game has no text for (a mod, a scripted effect) is shown as saved, like the level names.
+        eff=[dict(desc=name(e.get('desc')) if e.get('desc') else None,value=number(e.get('value')),since=e.get('date')) for e in a.blocks('effect')]
         eff=[e for e in eff if e['value']]
         if eff:
-            out['effects']=eff[:8]
+            if len(eff)>self.AUTONOMY_EFFECTS_SHOWN:
+                # The rows that move the score most are kept, and the cut is said: effects_total still sums all of them.
+                out['effects']=sorted(eff,key=lambda e:-abs(e['value']))[:self.AUTONOMY_EFFECTS_SHOWN]
+                out['effects_count']=len(eff)
+            else:out['effects']=eff
             # Each effect value is the cumulative autonomy score change since its date; their sum is the total change.
             total=round(sum(e['value'] for e in eff),3)
             out['effects_total']=total
             if out.get('progress') is not None and len({e['since'] for e in eff})==1:
                 out['progress_at_effects_start']=round(out['progress']-total,3)
             out['effects_note']=('each value is the cumulative change of the autonomy score (progress) since its date, not a daily or monthly rate; '
-                                 'effects_total is the change since then. Negative moves the subject toward the previous, less free level, positive toward the next.')
+                                 'effects_total is the change since then. Negative moves the subject toward the previous, less free level, positive toward the next. '
+                                 f'With more than {self.AUTONOMY_EFFECTS_SHOWN} saved effects only the largest are listed and effects_count gives their number; effects_total covers all of them.')
         # Freedom = score / NCountry.AUTONOMOUS_TOTAL_SCORE (5000), so a level spans (its min to the next min) x 5000
         # points (e.g. score 3488 in a 3000-4000 tier displays as 488 of 1000 toward the next autonomy level).
         total=self.game.define_number('NCountry.AUTONOMOUS_TOTAL_SCORE') if self.game is not None else None
@@ -3123,22 +3863,34 @@ class Intelligence:
                      'allowed within NDiplomacy.MAX_SCORE_DIFF_TO_CHANGE_AUTONOMY points of the next or previous cap.')
         return out
 
-    def wars(self,tag='',player_required=True):
-        try:player,_=self.country(tag)
-        except CopilotError:
-            # Grouping the wars needs no player; the world overview still wants them then.
-            if player_required:raise
-            player=None
-        # A relation of a country with itself cannot be split into two sides.
-        edges=[e for e in self.war_relations() if e['first']!=e['second']]
-        factions={}
-        for b in self.root.blocks('faction')+blocks(self.root.block('factions'),'faction'):
-            label=faction_label(b)
-            for m in bare(b.block('members')):factions.setdefault(str(m),label)
+    def _war_groups(self, player):
+        """Prefer each saved roster. Group bilateral records without a roster by opposition."""
+        edges = [e for e in self.war_relations() if e['first'] != e['second']]
+        by_pair = {}
+        for edge in edges:
+            by_pair.setdefault(frozenset((edge['first'], edge['second'])), []).append(edge)
+        declared = [war for war in self._active_wars() if self._has_war_sides(war)]
+        coverage = Counter(frozenset((a, b)) for war in declared for a in war['attackers'] for b in war['defenders'])
+        for war in declared:
+            side = {t: 0 for t in war['attackers']}
+            side.update((t, 1) for t in war['defenders'])
+            local = []
+            for a in war['attackers']:
+                for b in war['defenders']:
+                    pair = frozenset((a, b))
+                    if coverage[pair] == 1:
+                        local.extend(by_pair[pair])
+                    else:
+                        # The bilateral record does not allocate its losses to individual
+                        # named wars. Preserve the opponent without counting those losses twice.
+                        local.append(dict(first=a, second=b, start_date=None, first_casualties=None,
+                                          second_casualties=None, first_instigator=None))
+            yield war, side, local, True
+        edges = [edge for pair, records in by_pair.items() if pair not in coverage for edge in records]
         adjacent={}
         for e in edges:
             adjacent.setdefault(e['first'],set()).add(e['second']);adjacent.setdefault(e['second'],set()).add(e['first'])
-        seen=set();conflicts=[]
+        seen=set()
         for start in sorted(adjacent,key=lambda t:(t!=player,t)):
             if start in seen:continue
             # Two-colour each connected war graph into opposing sides.
@@ -3150,19 +3902,61 @@ class Intelligence:
                     elif side[o]==side[t]:bipartite=False
             seen.update(side)
             members=set(side);local=[e for e in edges if e['first'] in members]
-            sides=[sorted(t for t,s in side.items() if s==k) for k in (0,1)]
-            # Who started each bilateral war, as saved: yes credits `first`, no credits `second`.
-            instigated=[0,0]
-            for e in local:
-                who=self.war_instigator(e)
-                if who is not None:instigated[side[who]]+=1
+            yield None, side, local, bipartite
+
+    def _war_rosters(self, player, factions):
+        """Project conflict names and sides without reading unit, casualty or subject summaries."""
+        for declared, side, local, bipartite in self._war_groups(player):
+            sides = [sorted(t for t, group in side.items() if group == k) for k in (0, 1)]
+            labels = []
+            for members in sides:
+                names = sorted({factions[t] for t in members if factions.get(t)})
+                labels.append(names[0] if names else members[0])
+            name = ' vs '.join(labels)
+            if declared is not None:
+                roles = ('attackers', 'defenders')
+                roster = dict(declared, name=declared['name'] or name, roles_known=True, derived_from='active_war')
+            else:
+                day = lambda date: tuple(int(x) if x.isdigit() else 0 for x in str(date).split('.'))
+                starts = [str(e['start_date']) for e in local if e['start_date']]
+                start = min(starts, key=day, default=None)
+                # The attackers are the side that opened the conflict. When only one side started
+                # any of its bilateral wars, that is the side; when both did, the wars with the
+                # earliest start date decide, and a tie between the sides leaves it unknown. Counting
+                # declarations would let later ones outvote the war that began it all.
+                started = {side[who] for edge in local if (who := self.war_instigator(edge)) is not None}
+                if len(started) == 2 and start is not None:
+                    started = {side[who] for edge in local if edge['start_date'] and day(edge['start_date']) == day(start)
+                               and (who := self.war_instigator(edge)) is not None}
+                known = len(started) == 1
+                first_attacks = 0 in started if known else sides[0][0] < sides[1][0]
+                roles = ('attackers', 'defenders') if first_attacks else ('defenders', 'attackers')
+                roster = dict(name=name, start_date=start, roles_known=known, derived_from='war_relations')
+            roster.update(zip(roles, sides))
+            yield roster, roles, side, local, bipartite
+
+    def wars(self,tag='',player_required=True):
+        try:player,_=self.country(tag)
+        except CopilotError:
+            # Grouping the wars needs no player; the world overview still wants them then.
+            if player_required:raise
+            player=None
+        factions={}
+        for b in self.root.blocks('faction')+blocks(self.root.block('factions'),'faction'):
+            label=faction_label(b)
+            for m in bare(b.block('members')):factions.setdefault(str(m),label)
+        conflicts = []
+        for roster, roles, side, local, bipartite in self._war_rosters(player, factions):
+            sides = (roster[roles[0]], roster[roles[1]])
             def summary(k):
                 facts=[self._country_war_facts(t) for t in sides[k]]
                 for f in facts:f['faction']=factions.get(f['tag'])
                 # A country without a units block (or without a country block) has unknown
                 # strength: it is counted as missing, never as zero divisions.
                 missing=sum(1 for f in facts if f.get('fielded_divisions') is None)
-                lost=[e['first_casualties'] if side[e['first']]==k else e['second_casualties'] for e in local]
+                # Each end of a bilateral war is counted for the side it is on. In a war graph that does not
+                # split into two sides an edge can have both ends on one side: both losses are then that side's.
+                lost=[x for e in local for end,x in (('first',e['first_casualties']),('second',e['second_casualties'])) if side[e[end]]==k]
                 divs=[f['fielded_divisions'] for f in facts if f.get('fielded_divisions') is not None]
                 labels=sorted({f['faction'] for f in facts if f['faction']})
                 for f in facts:
@@ -3172,16 +3966,9 @@ class Intelligence:
                     for f in facts:
                         if f['faction']==labels[0]:del f['faction']
                 return dict(factions=labels,members=facts,total_fielded_divisions=sum(divs) if divs else None,countries_without_unit_data=missing,casualties_suffered=numbers_sum(lost),capitulated_count=sum(1 for f in facts if f.get('capitulated')))
-            a,b=summary(0),summary(1)
-            # Side 0 is the side of the country asked about, so it must not decide the roles:
-            # they come from the saved instigators, and without a majority from a fixed order.
-            roles_known=instigated[0]!=instigated[1]
-            first_attacks=instigated[0]>instigated[1] if roles_known else sides[0][0]<sides[1][0]
-            roles=('attackers','defenders') if first_attacks else ('defenders','attackers')
-            starts=sorted((str(e['start_date']) for e in local if e['start_date']),key=lambda d:tuple(int(x) if x.isdigit() else 0 for x in d.split('.')))
-            name=' vs '.join(x['factions'][0] if x['factions'] else x['members'][0]['tag'] for x in (a,b))
-            conflict=dict(name=name,start_date=starts[0] if starts else None,**{roles[0]:a,roles[1]:b},bilateral_wars=len(local),roles_known=roles_known)
-            if not bipartite:conflict['note']='Sides overlap (a country is at war with members of its own side); grouping is approximate.'
+            conflict = dict(roster, bilateral_wars=len(local))
+            conflict.update({roles[0]: summary(0), roles[1]: summary(1)})
+            if not bipartite:conflict['note']='Sides overlap (a country is at war with members of its own side); grouping is approximate. casualties_suffered of a side then includes what its members lost fighting each other.'
             if player is not None and player in side:
                 rows=[]
                 for e in local:
@@ -3189,13 +3976,15 @@ class Intelligence:
                     mine=e['first']==player;other=e['second'] if mine else e['first']
                     row=self._country_war_facts(other);row.pop('fielded_divisions',None)
                     who=self.war_instigator(e)
-                    row.update(war_start=e['start_date'],enemy_losses=e['second_casualties'] if mine else e['first_casualties'],player_losses=e['first_casualties'] if mine else e['second_casualties'],player_started=who==player,started_by=who)
+                    row.update(war_start=e['start_date'],enemy_losses=e['second_casualties'] if mine else e['first_casualties'],player_losses=e['first_casualties'] if mine else e['second_casualties'],player_started=(who==player) if who is not None else None,started_by=who)
                     rows.append(row)
                 rows.sort(key=lambda r:-(r['enemy_losses'] or 0))
                 inflicted=numbers_sum(r['enemy_losses'] for r in rows);suffered=numbers_sum(r['player_losses'] for r in rows)
                 quiet=[r['tag'] for r in rows if r['enemy_losses']==0 and r['player_losses']==0]
-                conflict['player_summary']=dict(side=roles[side[player]],enemies=[r for r in rows if r['tag'] not in quiet],enemies_without_casualties=quiet,total_casualties_inflicted=inflicted,total_casualties_suffered=suffered,kill_ratio=ratio(inflicted,suffered) if suffered else None)
-                if not roles_known:conflict['player_summary']['side_note']='roles_known is false: side only names the key that holds the player\'s side, the save does not decide who started this war.'
+                # A war without losses yet (declared today) still has a start date and a country that started it.
+                quiet_facts=[{k:v for k,v in r.items() if k not in ('enemy_losses','player_losses')} for r in rows if r['tag'] in quiet]
+                conflict['player_summary']=dict(side=roles[side[player]],enemies=[r for r in rows if r['tag'] not in quiet],enemies_without_casualties=quiet,enemies_without_casualties_facts=quiet_facts,total_casualties_inflicted=inflicted,total_casualties_suffered=suffered,kill_ratio=ratio(inflicted,suffered) if suffered else None)
+                if not roster['roles_known']:conflict['player_summary']['side_note']='roles_known is false: side only names the key that holds the player\'s side, the save does not decide who started this war.'
                 conflict['player_war']=self._player_war(player,local,side)
                 outside=self.allies_outside_war(player,{r['tag'] for r in rows})
                 conflict['player_summary'].update(allies_not_in_war_count=len(outside),allies_not_in_war=outside)
@@ -3209,10 +3998,10 @@ class Intelligence:
         involving=[w for w in pending if w['target'] in allies or w['actor'] in allies]
         against=[w for w in involving if w['target'] in allies and w['actor'] not in allies]
         ours=[w for w in involving if w['actor'] in allies and w['target'] not in allies]
-        # Held against a member of the player's own faction: not usable while both are
-        # members, so not in your_side_wargoals_pending.
-        within=[w for w in pending if w['actor']==player and w['target'] in allies and w['target']!=player]
-        return dict(player=player,wargoals_within_your_side=within[:20],wargoals_within_your_side_count=len(within),wargoals_within_your_side_note='your wargoals against members of your own faction; they cannot start a war while both of you are in it, so your_side_wargoals_pending leaves them out',at_war='player_summary' in conflicts[0] if conflicts else False,wars=conflicts,wargoals_pending_against_your_side=against[:20],wargoals_pending_against_your_side_count=len(against),your_side_wargoals_pending=ours[:20],your_side_wargoals_pending_count=len(ours),evidence='Grouped from every country diplomacy/active_relations/war_relation (no active_war block in 1.19 saves). Sides are war-graph opponents, so they can differ from formal war declarations. attackers/defenders follow the saved first_was_instigator of each bilateral war (yes = first started it, no = second; started_by on the enemy rows); roles_known false = the save does not decide it, and the two keys are then only labels for the sides, not who attacked. total_fielded_divisions sums the members that have unit data and is absent when none has; countries_without_unit_data counts the others. in_faction false = a member outside the faction(s) of its side. The pending wargoal lists show at most 20 rows; the *_count keys give the full number. expire/days_left on a pending wargoal = the saved date it runs out and the game days until then (absent = no end date saved). Casualties are per bilateral war as saved; capitulation from country diplomacy.')
+        # Held by one member of the player's faction against another (the player included, as
+        # holder or as target): not usable while both are members, so in neither of the other lists.
+        within=[w for w in pending if w['actor'] in allies and w['target'] in allies and w['target']!=w['actor']]
+        return dict(player=player,wargoals_within_your_side=within[:20],wargoals_within_your_side_count=len(within),wargoals_within_your_side_note='wargoals held inside your own faction: yours against a member, and a member\'s against you or another member (actor = the holder). They cannot start a war while both countries are in the faction, so the other two lists leave them out',at_war='player_summary' in conflicts[0] if conflicts else False,wars=conflicts,wargoals_pending_against_your_side=against[:20],wargoals_pending_against_your_side_count=len(against),your_side_wargoals_pending=ours[:20],your_side_wargoals_pending_count=len(ours),evidence='Named active_war records provide their saved sides. Remaining wars are grouped from bilateral war_relation records, so inferred sides can differ from formal declarations. Inferred attackers/defenders follow the saved first_was_instigator of each bilateral war (yes = first started it, no = second; started_by on the enemy rows): the attackers are the side that started them, and when both sides started some, the side that started the earliest one (start_date). roles_known false = the save does not decide it (no instigator saved, or both sides started a war on the earliest date), and the two keys are then only labels for the sides, not who attacked. A row without started_by and player_started has no saved instigator. enemies_without_casualties = tags of the player\'s enemies with no recorded losses on either side; enemies_without_casualties_facts gives their war_start and who started it. In a war whose sides overlap (note on the war) casualties_suffered counts every loss of the side\'s members, also against each other. total_fielded_divisions sums the members that have unit data and is absent when none has; countries_without_unit_data counts the others. in_faction false = a member outside the faction(s) of its side. The pending wargoal lists show at most 20 rows; the *_count keys give the full number. expire/days_left on a pending wargoal = the saved date it runs out and the game days until then (absent = no end date saved). Casualties are per bilateral war as saved; capitulation from country diplomacy.')
 
     def _war_relation_records(self):
         """Every saved war_relation block once, keyed (first, second, start_date) -> its scalars.
@@ -3233,11 +4022,19 @@ class Intelligence:
     def war_instigator(self,e):
         """The tag that started one bilateral war (first_was_instigator yes -> first,
         no -> second), or None when the save does not record it."""
-        flag=self._war_relation_records().get((e['first'],e['second'],e['start_date']),{}).get('first_was_instigator')
-        return e['first'] if flag=='yes' else e['second'] if flag=='no' else None
+        flag = e['first_instigator']
+        return e['first'] if flag is True else e['second'] if flag is False else None
 
     def enemies_of(self,tag):
-        return {e['second'] if e['first']==tag else e['first'] for e in self.war_relations() if tag in (e['first'],e['second'])}
+        # One tag -> enemies table per war-relation list: callers ask once per ally, subject and
+        # holder, and filtering every bilateral war each time grew with the size of the faction.
+        relations=self.war_relations();index=self.__dict__.get('_enemy_index')
+        if index is None or index[0] is not relations:
+            table={}
+            for e in relations:
+                table.setdefault(e['first'],set()).add(e['second']);table.setdefault(e['second'],set()).add(e['first'])
+            index=self._enemy_index=(relations,table)
+        return set(index[1].get(tag,()))
 
     def allies_of(self,tag):
         allies={tag}
@@ -3245,6 +4042,19 @@ class Intelligence:
             members=[str(x) for x in bare(b.block('members'))]
             if tag in members:allies.update(members)
         return allies
+
+    def own_side(self,tag):
+        """`tag` with its faction members, its subjects and its overlord: the countries whose land,
+        supply hubs, ports, ships and wings stand on `tag`'s side on the map. allies_of() stays
+        the faction alone. A country `tag` is at war with is never on its side."""
+        cache=self.__dict__.setdefault('_own_side',{})
+        if tag not in cache:
+            side=set(self.allies_of(tag))
+            for overlord,subject in self.relation_index()[0]:
+                if overlord==tag and isinstance(subject,str):side.add(subject)
+                elif subject==tag and isinstance(overlord,str):side.add(overlord)
+            cache[tag]=frozenset((side-self.enemies_of(tag))|{tag})
+        return set(cache[tag])
 
     def war_participation(self,tag,enemies):
         """How far `tag` shares a set of enemies: ('yes'|'partial'|'no', shared, missing).
@@ -3271,7 +4081,7 @@ class Intelligence:
             rows.append(row)
         return rows
 
-    BORDER_NOTE='Province-level control as saved, reported by state name (the same state can appear on both sides when a front runs through it); sea routes/naval invasions are not covered. Borders count only where troops can cross: links touching states the game marks impassable are excluded (reported as impassable_border). General HOI4 engine rule (not in the game script files): units cannot attack an enemy from the land of a country that is not itself at war with that enemy; a call to arms brings that country and its border into the war. A strait crossing (two land provinces joined across a sea province in map/adjacencies.csv) counts as a border; strait_only / via_strait_only mark contact that exists only across a strait, which can be closed to troops (adjacency rules in the game files, enemy ships in the strait). When province buildings are saved, direct.own_state_supply and direct.target_state_supply list supply hubs, ports and railway levels on each side of the border (0 = none built) plus nearest_hub (land steps through that side\'s land) when a border state has no hub of its own.'
+    BORDER_NOTE='Province-level control as saved, reported by state name (the same state can appear on both sides when a front runs through it); sea routes/naval invasions are not covered. Borders count only where troops can cross: links touching states the game marks impassable are excluded (reported as impassable_border). General HOI4 engine rule (not in the game script files): units cannot attack an enemy from the land of a country that is not itself at war with that enemy; a call to arms brings that country and its border into the war. A strait crossing (two land provinces joined across a sea province in map/adjacencies.csv) counts as a border; strait_only / via_strait_only mark contact that exists only across a strait, which can be closed to troops (adjacency rules in the game files, enemy ships in the strait). When province buildings are saved, direct.own_state_supply and direct.target_state_supply list supply hubs, ports and railway levels on each side of the border (0 = none built) plus nearest_hub (land steps through that side\'s land, which includes its faction, subjects and overlord; searched up to 8 steps, found false = none within searched_steps, whole_area_searched true = none on all the land that side can reach) when a border state has no hub of its own.'
 
     def province_controllers(self):
         """Land province -> controlling tag. The save stores a province controller only
@@ -3300,7 +4110,7 @@ class Intelligence:
             raise CopilotError('MAP_UNAVAILABLE','State borders need the installed game map'+(f' ({m.reason})' if m is not None and m.reason else '')+'.',self.MAP_HELP)
         return m
 
-    MAP_HELP='Tell the player: the game map could not be read. Set HOI4_GAME_DIR in the MCP client configuration to the game folder (the one that contains map/ and common/) and restart the client. Tools that do not need the map still work, for example hoi4_get_wars, hoi4_get_country_details and hoi4_get_production.'
+    MAP_HELP='Tell the player: the game map could not be read; the message names the reason. When no game folder was found, set HOI4_GAME_DIR in the MCP client configuration to the game folder (the one that contains map/ and common/) and restart the client. When one map file is named as missing or damaged, let Steam verify the game files. Tools that do not need the map still work, for example hoi4_get_wars, hoi4_get_country_details and hoi4_get_production.'
     GAME_FILES_HELP='Tell the player: the game installation was not found. Set HOI4_GAME_DIR in the MCP client configuration to the game folder (the one that contains common/ and localisation/) and restart the client. Tools that read only the save still work.'
 
     def divisions_by_state(self,tag):
@@ -3356,7 +4166,8 @@ class Intelligence:
         is split, and looks for the nearest hub through `side_tag`'s own side (excluding `other_tag`)."""
         if self.root.block('provinces') is None:return None
         m=self.require_map();ctrl=self.province_controllers();pb=self.province_buildings();adj=self.province_links()
-        allies=self.allies_of(side_tag)
+        # Subjects and overlords supply each other like faction members (the same side as in supply_network).
+        allies=self.own_side(side_tag)
         side_friends={side_tag} if other_tag in allies else (allies|{side_tag})-{other_tag}
         def nearest_hub(starts,cap=8):
             seen=set(starts);front=list(starts)
@@ -3373,8 +4184,9 @@ class Intelligence:
                     if ctrl.get(best)!=side_tag:row['holder']=self.country_name(ctrl.get(best)) or ctrl.get(best)
                     return row
                 front=nxt
-                if not front:break
-            return None
+                if not front:return dict(found=False,searched_steps=step,whole_area_searched=True)
+            # Said outright, so that a state without a hub in reach does not look like one nobody checked.
+            return dict(found=False,searched_steps=cap)
         ordered=sorted(sids,key=lambda s:str(self.state_name(s)))
         rows=[]
         for s in ordered[:limit]:
@@ -3387,9 +4199,7 @@ class Intelligence:
             row=dict(state=self.state_name(s),supply_hubs_count=len(hubs),ports_count=len(ports),rail_max_level=max(rails,default=0),rail_provinces=sum(1 for x in rails if x),provinces=len(provs))
             if ports:row['max_port_level']=max(ports)
             if dmg:row['rail_damaged']=dmg
-            if not hubs and provs:
-                near=nearest_hub(provs)
-                if near:row['nearest_hub']=near
+            if not hubs and provs:row['nearest_hub']=nearest_hub(provs)
             rows.append(row)
         return rows
 
@@ -3406,7 +4216,7 @@ class Intelligence:
                 if status=='yes' or not rel['enemies']:continue
                 reach=sorted(o for o in self.border_states(a) if o in rel['enemies'] and o not in self.enemies_of(a))
                 if reach:blocked.append(dict(tag=a,name=self.country_name(a),relation=self.relation_label(a,rel),borders_enemies=[self.country_name(o) or o for o in reach[:6]],borders_enemies_count=len(reach) if len(reach)>6 else None))
-            return dict(player=player,neighbours=rows,neighbour_count=len(rows),allies_outside_war_bordering_enemies=blocked,hint='Pass target (tag or in-game name) for one country: direct border, borders through subjects/faction members and whether each is at war with the target.',note=self.BORDER_NOTE)
+            return dict(player=player,neighbours=rows,neighbour_count=len(rows),allies_outside_war_bordering_enemies=blocked,hint='Pass target (tag or in-game name) for one country: direct border, borders through subjects/faction members and whether each is at war with the target.',note=self.BORDER_NOTE,map_notes=list(getattr(self.map,'notes',None) or ()) or None)
         target,_=self.country(target)
         if target==player:raise CopilotError('INVALID_TAG','target must be another country than the player.','Pass target as the tag or in-game name of another country, or omit target to list every neighbour.')
         at_war=target in rel['enemies'];divisions=self.divisions_by_state(player)
@@ -3458,6 +4268,7 @@ class Intelligence:
                 for s in relevant:
                     if s['navy']=='no':summary.append(f"Strait/canal {s['name']} is closed to {label(player)}'s navy (status: {s['status']}, trade: {s['trade']}).")
         out['summary']=summary;out['note']=self.BORDER_NOTE
+        if getattr(self.map,'notes',None):out['map_notes']=list(self.map.notes)
         return out
 
     SHARED_FALLBACK=('arms_factory','industrial_complex','dockyard','synthetic_refinery','fuel_silo','rocket_site','nuclear_reactor')
@@ -3515,16 +4326,22 @@ class Intelligence:
 
     def free_slot_states(self,tag,limit=15):
         """States `tag` owns or fully holds, with free building slots, most free first."""
-        player,c=self.country(tag);m=self.require_map()
+        player,c=self.country(tag)
+        # The game folder gives both the slot rules and the map: a building-slot question
+        # without it should name the game files, not the state borders.
         if self.game is None:raise CopilotError('GAME_FILES_UNAVAILABLE','Building slots need the installed game files.',self.GAME_FILES_HELP)
-        cores={self.state_id(x) for x in bare(c.block('cores'))};rows=[]
+        self.require_map()
+        # Without a saved cores block nothing says which owned states are cores (as in territory()).
+        cores_block=c.block('cores');cores_known=cores_block is not None
+        cores={self.state_id(x) for x in bare(cores_block)};rows=[]
         for k,b in named_children(self.root.block('states')):
             if not str(k).isdigit():continue
             sid=int(k);owner=b.get('owner');control=self.state_control(sid)
             if not (control and set(control)=={player}):continue
             slots=self.building_slots(sid,player)
             if not slots or slots['free']<=0:continue
-            row=dict(name=self.state_name(sid),status='core' if owner==player and sid in cores else 'owned non-core' if owner==player else 'occupied',owner=owner if owner!=player else None,**slots)
+            status='occupied' if owner!=player else 'owned' if not cores_known else 'core' if sid in cores else 'owned non-core'
+            row=dict(name=self.state_name(sid),status=status,owner=owner if owner!=player else None,**slots)
             if owner!=player:row['factories_allowed']=False
             res=b.block('resistance');comp=number(value(res,'compliance'))
             if row['status']!='core' and comp is not None:row['compliance']=round(comp,1)
@@ -3534,17 +4351,32 @@ class Intelligence:
                 speed=self.construction_speed(infra)
                 if speed is not None:row['construction_speed']=speed
             rows.append(row)
-        rows.sort(key=lambda r:(r['status']!='core',-r['free'],str(r['name'])))
         by=Counter();free=Counter()
         for r in rows:by[r['status']]+=1;free[r['status']]+=r['free']
         factor,sources=self.slot_factor(player)
-        # Show the roomiest states of every status, so core states never hide the
-        # (often larger) free space in owned non-core and occupied states.
-        per=max(3,limit//max(1,len(by)) if by else limit)
-        shown=[r for st in ('core','owned non-core','occupied') for r in sorted((x for x in rows if x['status']==st),key=lambda r:(-r['free'],str(r['name'])))[:per]]
-        occ=self.game.allied_buildings() if self.game is not None else []
-        cut={'states_cut':f'{len(shown)} of {len(rows)} states shown (the roomiest of each status); ask again with a higher limit for the rest.'} if len(shown)<len(rows) else {}
-        return dict(states=shown,states_with_free_slots=len(rows),**cut,build_costs=self.build_costs(),occupied_buildable=[self.game.name(k) or k for k in occ] if occ else None,free_by_status={k:dict(states=by[k],free_slots=free[k]) for k in by},slot_factor=factor,slot_factor_from=sources,note='total = floor(state category slots x (1 + slot_factor)) + the state\'s saved extra slots; used = built levels of slot-sharing buildings (factories, dockyards, refineries, silos…); queued = your construction queue; free = total - used - queued. Only states you hold completely are listed. occupied (owned by another country): factories_allowed=false; you can only build the buildings in occupied_buildable there (allied_build in the game files), so their free slots are not room for factories. For occupied states the factor is taken from your technologies, which is an assumption; compliance/resistance effects on what a factory there yields are in hoi4_lookup_game_data (kind compliance_modifier / occupation_law).')
+        # Show the roomiest states of every status, so core states never hide the (often larger)
+        # free space in owned non-core and occupied states. One row per status in turn: `limit`
+        # is a true maximum, and room one status does not need goes to the others.
+        order=('core','owned','owned non-core','occupied')
+        groups={st:sorted((x for x in rows if x['status']==st),key=lambda r:(-r['free'],str(r['name']))) for st in order}
+        take=dict.fromkeys(order,0);room=max(0,limit)
+        while room>0 and any(take[st]<len(groups[st]) for st in order):
+            for st in order:
+                if room>0 and take[st]<len(groups[st]):take[st]+=1;room-=1
+        shown=[r for st in order for r in groups[st][:take[st]]]
+        occ=self.game.allied_buildings()
+        cut={}
+        if len(shown)<len(rows):
+            hidden=', '.join(f'{len(groups[st])-take[st]} {st}' for st in order if len(groups[st])>take[st])
+            more='ask again with a higher limit for the rest' if limit<self.FREE_SLOT_LIMIT_MAX else 'limit is at its maximum, so name the other states in query to read their building_slots'
+            # total/returned/truncated is the shape the server reports under data.lists_cut.
+            cut=dict(states_cut=f'{len(shown)} of {len(rows)} states shown (the roomiest of each status); not shown: {hidden}. To see them, {more}.',total=len(rows),returned=len(shown),truncated=True)
+        note='total = floor(state category slots x (1 + slot_factor)) + the state\'s saved extra slots; used = built levels of slot-sharing buildings (factories, dockyards, refineries, silos…); queued = your construction queue; free = total - used - queued. Only states you hold completely are listed. occupied (owned by another country): factories_allowed=false; you can only build the buildings in occupied_buildable there (allied_build in the game files), so their free slots are not room for factories. For occupied states the factor is taken from your technologies, which is an assumption; compliance/resistance effects on what a factory there yields are in hoi4_lookup_game_data (kind compliance_modifier / occupation_law).'
+        if not cores_known:note+=' The save holds no cores block for this country, so which owned states are cores is unknown: they are listed with status "owned".'
+        return dict(states=shown,states_with_free_slots=len(rows),**cut,build_costs=self.build_costs(),occupied_buildable=[self.game.name(k) or k for k in occ] if occ else None,free_by_status={k:dict(states=by[k],free_slots=free[k]) for k in by},slot_factor=factor,slot_factor_from=sources,note=note)
+
+    # The highest limit hoi4_get_states accepts; above it "ask again with a higher limit" is a dead end.
+    FREE_SLOT_LIMIT_MAX=80
 
     def construction_speed(self,infra):
         # 1 + infra x effect / max level, both from the game files; None when unknown.
@@ -3560,9 +4392,16 @@ class Intelligence:
         for k in ('industrial_complex','arms_factory','dockyard','infrastructure','supply_node','rail_way'):
             v=number(idx[k]['block'].get('base_cost')) if k in idx else None
             if v is not None:out[self.game.name(k) or k]=v
-        r=self.game.infra_speed_rule()
-        rule=dict(formula=f"construction speed x (1 + infrastructure x {r['effect']} / {r['max_level']})",per_level_pct=round(r['effect']/r['max_level']*100,1) if r['effect'] and r['max_level'] else None,applies_to=[self.game.name(k) or k for k in r['affected'] if k in ('industrial_complex','arms_factory','dockyard','infrastructure','supply_node','rail_way','air_base','naval_base','synthetic_refinery','anti_air_building','bunker','radar_station','fuel_silo')]) if r['effect'] and r['max_level'] else None
-        return dict(base_cost=out,infrastructure_speed=rule,note='Base construction cost from the game files. Infrastructure multiplies construction speed (construction_speed on each state row) using INFRA_MAX_CONSTRUCTION_COST_EFFECT and infrastructure state_max (e.g. x1.6 at level 3, x2.0 at level 5). Days = cost / (factory output x construction_speed x other bonuses).') if out else None
+        r=self.game.infra_speed_rule();known=bool(r['effect'] and r['max_level'])
+        rule=dict(formula=f"construction speed x (1 + infrastructure x {r['effect']} / {r['max_level']})",per_level_pct=round(r['effect']/r['max_level']*100,1),applies_to=[self.game.name(k) or k for k in r['affected'] if k in ('industrial_complex','arms_factory','dockyard','infrastructure','supply_node','rail_way','air_base','naval_base','synthetic_refinery','anti_air_building','bunker','radar_station','fuel_silo')]) if known else None
+        if known:
+            # The example follows the rule that was read, so the note cannot contradict construction_speed.
+            top=r['max_level'];mid=min(3,top)
+            example=', '.join(f"x{round(1+lvl*r['effect']/top,2)} at level {lvl:g}" for lvl in dict.fromkeys((mid,top)))
+            speed=f'Infrastructure multiplies construction speed (construction_speed on each state row) using INFRA_MAX_CONSTRUCTION_COST_EFFECT and infrastructure state_max (e.g. {example}).'
+        else:
+            speed='The infrastructure speed rule (INFRA_MAX_CONSTRUCTION_COST_EFFECT and infrastructure state_max) could not be read from the game files, so construction_speed is not given.'
+        return dict(base_cost=out,infrastructure_speed=rule,note=f'Base construction cost from the game files. {speed} Days = cost / (factory output x construction_speed x other bonuses).') if out else None
 
     def build_rule(self,owner,player):
         # Owned (core or not) = every building; held but owned by another country = only
@@ -3625,7 +4464,8 @@ class Intelligence:
             naval_headquarters=(max(hq_levels) if hq_levels else 0) if coastal_read else None,
             naval_headquarters_count=len(hq_levels) if len(hq_levels)>1 else None,
             victory_points=vp if read else None,
-            region=self.region_name(m.provinces_of.get(sid,[None])[0]),
+            # A state the map files leave without provinces (listed again by a later state file) has no region.
+            region=self.region_name((m.provinces_of.get(sid) or [None])[0]),
             impassable=True if sid in m.impassable else None,
         )
         divisions=self.divisions_by_state(player).get(sid)
@@ -3649,6 +4489,12 @@ class Intelligence:
             if isinstance(row.get(k),str):row[k+'_relation']='self' if row[k]==player else self.relation_label(row[k],rel)
         return row
 
+    def _state_names_cut(self,sids,cap):
+        """State names in name order, at most `cap`, and the cut marker for the list: total/returned/truncated
+        (the shape the server reports under data.lists_cut), or None when every name is shown."""
+        sids=sorted(sids,key=lambda s:str(self.state_name(s)))
+        return [self.state_name(s) for s in sids[:cap]],self._cut(len(sids),cap)
+
     def states(self,tag='',ids=(),controlled_by='',free_slots=False,limit=15):
         player,_=self.country(tag);out=dict(player=player)
         if free_slots:out['free_slots']=self.free_slot_states(player,limit)
@@ -3662,11 +4508,14 @@ class Intelligence:
                 if who==holder:
                     if owners.get(sid)!=holder:held.setdefault(owners.get(sid),{}).setdefault(sid,0);held[owners.get(sid)][sid]+=1
                     else:own_held[sid]=own_held.get(sid,0)+1
+            # `limit` lifts the name lists above their usual length (30 fully held, 8 partly held).
+            full_cap=max(limit,30);part_cap=max(limit,8)
             rows=[]
             for owner,states in sorted(held.items(),key=lambda x:-len(x[1])):
                 full=[s for s,n in states.items() if n==len([p for p in m.provinces_of[s] if p in ctrl])]
                 partial=[s for s in states if s not in full]
-                rows.append(dict(owner=owner,owner_name=self.country_name(owner),state_count=len(states),states=self._names(full,30),partly_held=self._names(partial,8)))
+                names,cut=self._state_names_cut(full,full_cap);part_names,part_cut=self._state_names_cut(partial,part_cap)
+                rows.append(dict(owner=owner,owner_name=self.country_name(owner),state_count=len(states),states=names,states_cut=cut,partly_held=part_names,partly_held_cut=part_cut))
             own_full=[s for s,n in own_held.items() if n==len([p for p in m.provinces_of[s] if p in ctrl])]
             own_partial=[s for s in own_held if s not in own_full]
             all_held=sorted(set(own_held)|{s for st in held.values() for s in st},key=lambda s:str(self.state_name(s)))
@@ -3675,27 +4524,44 @@ class Intelligence:
                 if len(sc)>1:
                     ports=[dict(province=p,level=lvl,**({'damaged_to':ok} if ok<lvl else {})) for p in m.provinces_of.get(sid,[]) if ctrl.get(p)==holder and 'naval_base' in pb.get(p,{}) for lvl,ok in (pb[p]['naval_base'],)]
                     split_states.append(dict(id=sid,state=self.state_name(sid),owner=owners.get(sid),province_control=dict(sc.most_common()),ports_held=ports or None))
+            own_names,own_cut=self._state_names_cut(own_full,full_cap);own_part_names,own_part_cut=self._state_names_cut(own_partial,part_cap)
             out.update(
                 controlled_by=holder,
                 controlled_foreign=rows,
                 controlled_foreign_state_count=sum(r['state_count'] for r in rows),
-                controlled_own=self._names(own_full,30) if own_full else None,
-                controlled_own_partly_held=self._names(own_partial,8) if own_partial else None,
+                controlled_own=own_names or None,
+                controlled_own_cut=own_cut,
+                controlled_own_partly_held=own_part_names or None,
+                controlled_own_partly_held_cut=own_part_cut,
                 controlled_own_state_count=len(own_held),
                 controlled_state_count=len(all_held),
-                controlled_split=split_states or None,
+                # With saved province controllers an empty list says that no held state is split; without them it is unknown.
+                controlled_split=split_states if ctrl else None,
             )
-        out['note']='owner = who the state belongs to; controller = who holds it now (province_control lists tags by province count when a state is split); cores = countries with a core on the state. controlled_by returns both controlled_foreign (states owned by another tag where holder controls provinces) and controlled_own (holder\'s own states where holder controls provinces), plus controlled_split (contested states with province_control and ports_held). naval_base = highest port level in the state, 0 = no port; naval_supply_hub and naval_headquarters are reported on coastal states with ports (0 when none built); naval_base and victory_points are absent when the save has no province records to read them from. building_slots: total/used/queued/free for whoever holds the state (see free_slots=true for the formula); queued is absent when the construction queue of the holder could not be read. Province-level control as saved.'
+        # Each sentence explains fields of this answer: an answer without rows carries no legend.
+        notes=[]
+        if out.get('states'):
+            notes.append('owner = who the state belongs to; controller = who holds it now (province_control lists tags by province count when a state is split); cores = countries with a core on the state.')
+            if any('naval_base' in r for r in out['states']):
+                notes.append('naval_base = highest port level in the state, 0 = no port.')
+                if any(r.get('naval_supply_hub') is not None or r.get('naval_headquarters') is not None for r in out['states']):notes.append('naval_supply_hub and naval_headquarters are reported on coastal states with ports (0 when none built).')
+                if any(r.get('naval_base') is None or r.get('victory_points') is None for r in out['states']):notes.append('naval_base and victory_points are absent when the save has no province records to read them from.')
+            if any(r.get('building_slots') for r in out['states']):notes.append('building_slots: total/used/queued/free for whoever holds the state (see free_slots=true for the formula); queued is absent when the construction queue of the holder could not be read.')
+        if controlled_by:notes.append('controlled_by returns both controlled_foreign (states owned by another tag where holder controls provinces) and controlled_own (holder\'s own states where holder controls provinces), plus controlled_split (contested states with province_control and ports_held); a list of names that was shortened has a *_cut entry beside it (total, returned), and a higher limit shows more names. Province-level control as saved.')
+        if notes:out['note']=' '.join(notes)
         return out
 
     def subject_summary(self,tag):
         """Compact facts for one subject; full sections stay behind subject_tag/details."""
         c=child(self.root.block('countries'),tag)
         if c is None:return {}
-        owned=[self.state(self.state_id(k)) for k,b in named_children(self.root.block('states')) if b.get('owner')==tag]
+        state_records=self.root.block('states')
+        owned=[self.state(self.state_id(k)) for k,b in named_children(state_records) if b.get('owner')==tag]
         owned.sort(key=lambda s:-((s.get('mil') or 0)+(s.get('civ') or 0)+(s.get('dock') or 0)+(s.get('manpower') or 0)/1e6))
-        factories={k:sum(s.get(k) or 0 for s in owned) for k in ('mil','civ','dock')}
-        row=dict(ruling_party=self.politics(c).get('ruling_party'),fielded_divisions=self._country_war_facts(tag).get('fielded_divisions'),manpower_free=self.logistics(tag,c).get('manpower_free'),factories_in_states=factories,state_count=len(owned),states=[s.get('name') or s['id'] for s in owned[:5]],current_focus=self.focus(c).get('current'))
+        factories = None
+        if state_records is not None:
+            factories = {k: numbers_sum(s.get(k) for s in owned) if owned else 0 for k in ('mil','civ','dock')}
+        row=dict(ruling_party=self.politics(c).get('ruling_party'),fielded_divisions=self._country_war_facts(tag).get('fielded_divisions'),manpower_free=self.logistics(tag,c).get('manpower_free'),factories_in_states=factories,state_count=len(owned) if state_records is not None else None,states=[s.get('name') or s['id'] for s in owned[:5]],current_focus=self.focus(c).get('current'))
         if value(c.block('diplomacy'),'capitulated')=='yes':row['capitulated']=True
         m=getattr(self,'map',None)
         if m is not None and m.available:
@@ -3719,7 +4585,10 @@ class Intelligence:
         oos=result.get('out_of_supply_divisions')
         if oos and members and oos==len([d for d in members if d is not None]) and len(members)>=2:result['all_out_of_supply']=True
         gain=[number(d.get('supply_gain')) for d in members];gain=[x for x in gain if x is not None]
-        if gain:result['avg_supply_gain']=round(sum(gain)/len(gain),3)
+        if gain:
+            # A damaged save can hold a number beyond float range: the average is then unknown, the tool still answers.
+            try:result['avg_supply_gain']=finite(round(sum(gain)/len(gain),3))
+            except ArithmeticError:pass
         return {k:v for k,v in result.items() if v is not None}
 
     CAPITAL_POCKET_MAX=25
@@ -3730,16 +4599,45 @@ class Intelligence:
             cmap=self._cmap=dict(named_children(self.root.block('countries')))
         return cmap
 
+    @staticmethod
+    def _cut(total,shown):
+        """Marker beside a plain list that was shortened: total/returned/truncated, the shape the server
+        reports under data.lists_cut. None when nothing was left out."""
+        return dict(total=total,returned=shown,truncated=True) if total>shown else None
+
+    def _land_sides(self,tag):
+        """(side, passable) for `tag`'s troops on land. side = tag, its faction, its subjects and its
+        overlords: their capitals supply its troops. passable adds the countries that grant tag military
+        access (the same friendly set strait_statuses uses). A country at war with tag is in neither."""
+        cache=self.__dict__.setdefault('_land_sides_cache',{})
+        if tag not in cache:
+            side=set(self.allies_of(tag))
+            # A tag without a country block (a dynamic tag seen only in a war) has just its faction.
+            if self._countries_map().get(tag) is not None:
+                rel=self.relations_of(tag);side|={x for x in rel['subjects']|rel['overlords'] if isinstance(x,str)}
+            hostile=self.enemies_of(tag);side-=hostile
+            cache[tag]=(side,(side|set(self.military_access_from(tag)))-hostile)
+        return cache[tag]
+
+    def _pocket_states(self,provinces,limit=6):
+        """Names of the states under `provinces` (the id where the game files give no name), at most
+        `limit`, and the cut marker for that list."""
+        m=self.map
+        # state_name gives text or, without a localised name, the integer id: sort them as text.
+        names=sorted({self.state_name(m.state_of.get(p)) for p in provinces if m.state_of.get(p) is not None},key=str)
+        return names[:limit],self._cut(len(names),limit)
+
     def _pocket(self,tag,start_prov,cap=4000):
-        """From one land province: the friendly area it belongs to and whether that area is cut off
-        from its side's capital by hostile land (or encircled in a small closed capital pocket <= 25
-        provinces with no neutral escape). Cached per area."""
+        """From one land province: the friendly area it belongs to and whether hostile land closes that
+        area off from its side's capital (or encircles it in a small closed capital pocket <= 25
+        provinces with no neutral escape). Land that merely has no land link to the capital (an island,
+        an overseas holding, an exclave beside neutral land) is not cut off. Cached per area."""
         cache=self.__dict__.setdefault('_pockets',{})
         if (tag,start_prov) in cache:return cache[(tag,start_prov)]
         m=self.map;ctrl=self.province_controllers();pb=self.province_buildings();adj=self.province_links()
-        friends=self.allies_of(tag);hostile=self.enemies_of(tag);cmap=self._countries_map()
+        side,friends=self._land_sides(tag);hostile=self.enemies_of(tag);cmap=self._countries_map()
         cap_of={}
-        for a in friends:
+        for a in side:
             ac=cmap.get(a)
             if ac is not None and ac.get('capital') is not None:
                 for p in m.provinces_of.get(ac.get('capital'),[]):cap_of.setdefault(p,set()).add(a)
@@ -3764,8 +4662,9 @@ class Intelligence:
         if large_with_cap or (cap_hit and (len(seen)>self.CAPITAL_POCKET_MAX or not ring or neutral_ring)):
             res=dict(cut_off=False,reaches='capital')
         elif cap_hit:
-            caps=sorted(cap_hit)
-            res=dict(cut_off=True,kind='capital_pocket',pocket_provinces=len(seen),pocket_states=sorted({self.state_name(m.state_of.get(p)) for p in seen if m.state_of.get(p) is not None})[:6],ring_held_by=sorted(ring),capitals_in_pocket=caps)
+            caps=sorted(cap_hit);states,states_cut=self._pocket_states(seen)
+            res=dict(cut_off=True,kind='capital_pocket',pocket_provinces=len(seen),pocket_states=states,ring_held_by=sorted(ring),capitals_in_pocket=caps)
+            if states_cut:res['pocket_states_cut']=states_cut
             if hub is not None:res['hub_in_pocket']=self.state_name(m.state_of.get(hub))
             if port is not None:
                 ps=self.state_name(m.state_of.get(port))
@@ -3774,23 +4673,34 @@ class Intelligence:
                 res['note']=f'Closed landlocked pocket around friendly capital ({", ".join(caps)}): troops are encircled with no retreat, though the game still grants local capital supply while the capital holds.'
         elif len(seen)>=cap:
             res=dict(cut_off=False,reaches='a large area of its own side')
-        else:
-            res=dict(cut_off=True,kind='pocket' if len(seen)<=60 else 'region cut off from the capital',pocket_provinces=len(seen),pocket_states=sorted({self.state_name(m.state_of.get(p)) for p in seen if m.state_of.get(p) is not None})[:6],ring_held_by=sorted(ring))
+        elif ring and not neutral_ring:
+            states,states_cut=self._pocket_states(seen)
+            res=dict(cut_off=True,kind='pocket' if len(seen)<=60 else 'region cut off from the capital',pocket_provinces=len(seen),pocket_states=states,ring_held_by=sorted(ring))
+            if states_cut:res['pocket_states_cut']=states_cut
             if hub is not None:res['hub_in_pocket']=self.state_name(m.state_of.get(hub))
             if port is not None:res.update(port_in_pocket=self.state_name(m.state_of.get(port)),note='Cut off by land, but a port with a naval base is inside: supply may still come by sea.')
-        # Every province of a closed pocket shares the answer.
-        for p in (seen if res['cut_off'] else {start_prov}):cache[(tag,p)]=res
+        else:
+            # No capital by land, yet no enemy closes the area in: an island, an overseas holding, an
+            # exclave beside neutral land or troops abroad. That is not a pocket, in peace or in war.
+            res=dict(cut_off=False,reaches='own land with no land link to the capital')
+        # Every province of the area shares the answer. A start on land its side does not hold can
+        # join two separate areas, so only that province is remembered then.
+        for p in (seen if ctrl.get(start_prov) in friends else {start_prov}):cache[(tag,p)]=res
         return res
 
-    def enemy_pockets(self,tag,max_provs=60,max_cap_provs=None):
-        """Closed pockets of enemy divisions whose ring touches `tag` (indicator from the map and province control)."""
+    # A pocket of enemy troops is reported up to this many provinces.
+    ENEMY_POCKET_MAX=60
+
+    def enemy_pockets(self,tag):
+        """Closed pockets of enemy divisions whose ring touches `tag` (indicator from the map and province
+        control), most divisions first. The caller decides how many to show."""
         m=getattr(self,'map',None)
         if m is None or not m.available:return []
         enemies=self.enemies_of(tag)
         if not enemies:return []
-        if max_cap_provs is None:max_cap_provs=self.CAPITAL_POCKET_MAX
         ctrl=self.province_controllers();adj=self.province_links();pb=self.province_buildings();cmap=self._countries_map()
-        friends=self.allies_of(tag)|{tag}
+        # Land of tag's subjects, overlords and access-givers closes a pocket as its own land does.
+        friends=self._land_sides(tag)[1]|{tag}
         enemy_side=set(enemies)
         for e in list(enemies):enemy_side|=self.allies_of(e)
         enemy_side-=friends
@@ -3807,7 +4717,7 @@ class Intelligence:
         if not divs_by_prov:return []
         seeds={p for p,h in ctrl.items() if p not in m.sea and h in enemy_side and any(nb not in m.sea and ctrl.get(nb)==tag for nb in adj.get(p,()))}
         visited=set();pockets=[]
-        for sp in seeds:
+        for sp in sorted(seeds):
             if sp in visited:continue
             comp={sp};q=[sp];ring=set();neutral_ring=set();caps=set();best_port=None;too_big=False
             while q:
@@ -3822,21 +4732,23 @@ class Intelligence:
                     if h in enemy_side:
                         if nb not in comp:
                             comp.add(nb)
-                            if len(comp)>max_provs:too_big=True;break
+                            if len(comp)>self.ENEMY_POCKET_MAX:too_big=True;break
                             q.append(nb)
                     elif h in friends:ring.add(h)
                     elif h:neutral_ring.add(h)
                 if too_big:break
             visited|=comp
             if too_big or tag not in ring:continue
-            if caps and (len(comp)>max_cap_provs or neutral_ring):continue
+            if caps and (len(comp)>self.CAPITAL_POCKET_MAX or neutral_ring):continue
             dc=Counter()
             for p in comp:
                 if p in divs_by_prov:dc+=divs_by_prov[p]
             total_divs=sum(dc.values())
             if not total_divs:continue
-            states=sorted({self.state_name(m.state_of.get(p)) for p in comp if m.state_of.get(p) is not None})
-            row=dict(kind='capital_pocket' if caps else 'pocket',provinces=len(comp),states=states[:6],enemy_divisions=total_divs,by_country=dict(dc.most_common(5)),ring_held_by=sorted(ring))
+            states,states_cut=self._pocket_states(comp)
+            row=dict(kind='capital_pocket' if caps else 'pocket',provinces=len(comp),states=states,enemy_divisions=total_divs,by_country=dict(dc.most_common(5)),ring_held_by=sorted(ring))
+            if states_cut:row['states_cut']=states_cut
+            if len(dc)>5:row['by_country_cut']=self._cut(len(dc),5)
             if neutral_ring:row['neutral_border']=sorted(neutral_ring)
             if caps:row['capitals_in_pocket']=sorted(caps)
             if best_port is not None:row['port_in_pocket']=f'{best_port[1]} (level {best_port[0]})'
@@ -3848,24 +4760,31 @@ class Intelligence:
                 row['note']=f'Port inside ({best_port[1]}, level {best_port[0]}): sea supply or evacuation may remain possible until taken.'
             pockets.append(row)
         pockets.sort(key=lambda x:(-x['enemy_divisions'],x['provinces']))
-        return pockets[:6]
+        return pockets
 
-    def encirclement(self,tag,locs):
-        """Indicator per army: how many of its divisions stand on land cut off from their side's capital by
-        land an enemy holds (a pocket), and which pockets. None
+    # Rows shown per list in hoi4_get_army_theatres; a theatre or army filter lifts the smaller ones to DETAIL_ROWS.
+    ARMIES_SHOWN=22;ORDERS_SHOWN=6;FRONTS_SHOWN=10;POCKETS_SHOWN=3;ENEMY_POCKETS_SHOWN=6;DETAIL_ROWS=40
+
+    def encirclement(self,tag,locs,shown=None):
+        """Indicator per army: how many of its divisions stand on land that land an enemy holds cuts off from
+        their side's capital (a pocket), and which pockets, the one with most divisions first. None
         without the map or without divisions on land."""
         m=getattr(self,'map',None)
         if m is None or not m.available:return None
         land=[p for p in locs if p not in m.sea]
         if not land:return None
+        shown=self.POCKETS_SHOWN if shown is None else shown
         pockets={};cut=0
         for p in land:
             r=self._pocket(tag,p)
             if r['cut_off']:
-                cut+=1;key=tuple(r['pocket_states'])
-                pockets.setdefault(key,dict(r,divisions=0))['divisions']+=1
+                # One cached record per pocket: state names do not tell two pockets in one state apart.
+                cut+=1;pockets.setdefault(id(r),dict(r,divisions=0))['divisions']+=1
         out=dict(cut_off_divisions=cut,divisions_on_land=len(land))
-        if pockets:out['pockets']=list(pockets.values())[:3]
+        if pockets:
+            rows=sorted(pockets.values(),key=lambda x:-x['divisions'])
+            out['pockets']=rows[:shown]
+            if len(rows)>shown:out['pockets_cut']=self._cut(len(rows),shown)
         return out
 
     EXECUTION_MODES={0:'Careful',1:'Balanced',2:'Aggressive'}
@@ -3880,9 +4799,18 @@ class Intelligence:
         if blk is not None and blk.get('training')=='yes':out['training']=True
         return out
 
-    def army_theatres(self,tag=''):
+    def army_theatres(self,tag='',limit=None,theatre='',army=''):
+        """Theatres with their fronts, army groups and armies. limit = armies shown per theatre (the
+        largest first; default ARMIES_SHOWN). theatre / army = only theatres / armies whose name (for an
+        army also its army group's name) contains the text (several: comma-separated); a filtered answer
+        shows longer order, front and pocket lists, which is how rows left out of the full answer are read."""
         tag,c=self.country(tag)
         theatres=c.block('theatres')
+        limit=self.ARMIES_SHOWN if type(limit) is not int or limit<1 else limit
+        want_theatre=[x.strip().lower() for x in theatre.split(',') if x.strip()] if isinstance(theatre,str) else []
+        want_army=[x.strip().lower() for x in army.split(',') if x.strip()] if isinstance(army,str) else []
+        detail=bool(want_theatre or want_army)
+        orders_shown=self.DETAIL_ROWS if detail else self.ORDERS_SHOWN;fronts_shown=self.DETAIL_ROWS if detail else self.FRONTS_SHOWN
         ul=self.unit_leaders(tag,c)
         ul_map=ul['by_leader_key'] if ul is not None else {}
         def resolve_cmd(blk):
@@ -3910,8 +4838,12 @@ class Intelligence:
             st_name=self.state_name(m.state_of.get(loc)) if m is not None and isinstance(loc,int) and m.state_of.get(loc) is not None else None
             dur=number(lc.get('duration'))
             combats.append((atk,dfn,st_name,int(dur) if dur is not None and dur==int(dur) else dur))
-        result=[]
+        result=[];theatre_names=[]
         for t in blocks(theatres,'theatre'):
+            names=[g.get('name') for g in t.blocks('theater_group')]
+            t_name=names[0] if names else f'theatre {identifier(t)}'
+            theatre_names.append(str(t_name))
+            if want_theatre and not any(x in str(t_name).lower() for x in want_theatre):continue
             groups={identifier(g):g for g in t.blocks('orders_group')}
             fronts={identifier(f):f for f in t.blocks('front')}
             def front_enemies(fid):
@@ -3921,7 +4853,11 @@ class Intelligence:
             parent={}
             for gid,g in army_groups.items():
                 for ref in g.blocks('orders_group'):parent[identifier(ref)]=g.get('name')
+            if want_army:
+                groups={gid:g for gid,g in groups.items() if any(x in str(g.get('name') or '').lower() or x in str(parent.get(gid) or '').lower() for x in want_army)}
+                if not groups:continue
             def read_orders(g):
+                """(orders shown, at-war countries faced, number of orders the save holds)."""
                 orders=[];seen=set();facing=set()
                 for o in g.blocks('order_instance'):
                     rf=o.block('root_front')
@@ -3954,7 +4890,7 @@ class Intelligence:
                                 row['total_target_provinces']=len(inv_targets)
                                 row['strait_warning']=f"Naval route from province {src_prov} is blocked by closed strait/canal ({', '.join(s['name'] for s in needed)}): {len(blocked_provs)} of {len(inv_targets)} target provinces cannot be reached by surface ships."
                     orders.append(row)
-                return orders[:6],facing
+                return orders[:orders_shown],facing,len(orders)
             # A field marshal's army group can hold the battleplan order itself while its child armies
             # contain only members; those child armies inherit the group's order.
             group_orders={gid:read_orders(g) for gid,g in army_groups.items()}
@@ -3965,10 +4901,10 @@ class Intelligence:
             for gid,g in groups.items():
                 members=[divisions.get(unit_key(m.block('unit'))) for m in g.blocks('member')]
                 comp=Counter(templates.get(identifier(d.block('division_template_id')),{}).get('name') or 'unknown template' for d in members if d is not None)
-                orders,facing=read_orders(g)
+                orders,facing,orders_total=read_orders(g)
                 inherited=None
                 if not orders and gid in group_of and group_orders[group_of[gid]][0]:
-                    inherited=group_orders[group_of[gid]][0];facing=facing|group_orders[group_of[gid]][1]
+                    inherited,group_facing,inherited_total=group_orders[group_of[gid]];facing=facing|group_facing
                 located=None
                 if m is not None:
                     # Where the divisions stand now, as opposed to what the order targets.
@@ -3982,7 +4918,7 @@ class Intelligence:
                     located=[dict(state=k,divisions=v,**({'controlled_by':sorted(holders[k])} if k in holders else {})) for k,v in spots.most_common(4)]
                     if len(spots)>4:located.append(dict(state=f'+{len(spots)-4} more states',divisions=sum(spots.values())-sum(v for _,v in spots.most_common(4))))
                 our,enemy=number(g.get('our_power')),number(g.get('enemy_power'))
-                pocket=self.encirclement(tag,[d.get('location') for d in members if d is not None and isinstance(d.get('location'),int)]) if m is not None and members else None
+                pocket=self.encirclement(tag,[d.get('location') for d in members if d is not None and isinstance(d.get('location'),int)],self.DETAIL_ROWS if detail else None) if m is not None and members else None
                 cmd=resolve_cmd(g)
                 m_keys={unit_key(mb.block('unit')) for mb in g.blocks('member')}-{(None,None)}
                 combat_info=None
@@ -3997,14 +4933,18 @@ class Intelligence:
                     if c_battles:
                         combat_info=dict(battles=c_battles,divisions_attacking=c_atk,divisions_defending=c_def)
                         if c_states:combat_info['states']=c_states[:6]
+                        if len(c_states)>6:combat_info['states_cut']=self._cut(len(c_states),6)
                         if c_dur:combat_info['max_duration_hours']=max(c_dur)
-                armies.append(dict(name=g.get('name'),**({'commander':cmd} if cmd else {}),army_group=parent.get(gid),divisions_count=len(members),located_in=located,**({'encirclement':pocket} if pocket else {}),composition=dict(comp),**self._exec_fields(g),orders=orders,**({'orders_from_army_group':inherited} if inherited else {}),**({'combat':combat_info} if combat_info else {}),facing=sorted(facing),our_power=round(our,1) if our is not None else None,enemy_power=round(enemy,1) if enemy is not None else None,power_ratio=ratio(our,enemy) if enemy else None,condition=self.division_condition([d for d in members if d is not None])))
+                row=dict(name=g.get('name'),**({'commander':cmd} if cmd else {}),army_group=parent.get(gid),divisions_count=len(members),located_in=located,**({'encirclement':pocket} if pocket else {}),composition=dict(comp),**self._exec_fields(g),orders=orders)
+                if orders_total>len(orders):row['orders_cut']=self._cut(orders_total,len(orders))
+                if inherited:
+                    row['orders_from_army_group']=inherited
+                    if inherited_total>len(inherited):row['orders_from_army_group_cut']=self._cut(inherited_total,len(inherited))
+                row.update(**({'combat':combat_info} if combat_info else {}),facing=sorted(facing),our_power=round(our,1) if our is not None else None,enemy_power=round(enemy,1) if enemy is not None else None,power_ratio=ratio(our,enemy) if enemy else None,condition=self.division_condition([d for d in members if d is not None]))
+                armies.append(row)
             armies.sort(key=lambda a:-a['divisions_count'])
-            armies_total=len(armies)
-            if len(armies)>22:
-                armies=armies[:22]
-            names=[g.get('name') for g in t.blocks('theater_group')]
-            assigned={unit_key(m.block('unit')) for g in groups.values() for m in g.blocks('member')}
+            armies_total=len(armies);armies=armies[:limit]
+            assigned={unit_key(m.block('unit')) for g in t.blocks('orders_group') for m in g.blocks('member')}
             unassigned=sum(1 for u in t.blocks('unit') if unit_key(u) not in assigned)
             hostile=Counter();front_provs={}
             for fid,f in fronts.items():
@@ -4014,7 +4954,7 @@ class Intelligence:
                     hostile[key]+=len(provs)
                     front_provs.setdefault(key,[]).extend(provs)
             enemy_fronts=[]
-            for k,v in hostile.most_common(10):
+            for k,v in hostile.most_common(fronts_shown):
                 row=dict(enemies=k,front_provinces=v)
                 if m is not None and front_provs.get(k):
                     fprovs=front_provs[k];foe_set=set(k.split(', '))
@@ -4022,35 +4962,82 @@ class Intelligence:
                     f_sids=list(dict.fromkeys(m.state_of.get(p) for p in fprovs if m.state_of.get(p) is not None))
                     holders=sorted({ctrl.get(p) for p in fprovs if ctrl.get(p) and ctrl.get(p)!=tag})
                     if f_sids:row['states']=[self.state_name(s) for s in f_sids[:8]]
+                    if len(f_sids)>8:row['states_cut']=self._cut(len(f_sids),8)
                     if holders:row['held_by']=holders
-                    seen_e={q for p in fprovs for q in adj.get(p,()) if q not in m.sea and ctrl.get(q) in foe_set}
-                    for s in f_sids:
-                        for q in m.provinces_of.get(s,[]):
-                            if ctrl.get(q) in foe_set:seen_e.add(q)
-                    queue=list(seen_e)
-                    while queue and len(seen_e)<120:
-                        cur=queue.pop(0)
-                        for q in adj.get(cur,()):
-                            if q not in seen_e and q not in m.sea and ctrl.get(q) in foe_set:
-                                seen_e.add(q);queue.append(q)
-                                if len(seen_e)>=120:break
-                    e_sids=list(dict.fromkeys(m.state_of.get(p) for p in seen_e if m.state_of.get(p) is not None))
+                    # Enemy land behind the front, breadth-first, so the states and ports listed are the
+                    # nearest ones (steps = provinces from the front), not an arbitrary pick.
+                    steps={}
+                    for q in sorted({q for p in fprovs for q in adj.get(p,()) if q not in m.sea and ctrl.get(q) in foe_set}|{q for s in f_sids for q in m.provinces_of.get(s,[]) if ctrl.get(q) in foe_set}):steps[q]=1
+                    queue=list(steps);at=0
+                    while at<len(queue) and len(steps)<self.FRONT_DEPTH_PROVINCES:
+                        cur=queue[at];at+=1
+                        for q in sorted(adj.get(cur,())):
+                            if q not in steps and q not in m.sea and ctrl.get(q) in foe_set:
+                                steps[q]=steps[cur]+1;queue.append(q)
+                                if len(steps)>=self.FRONT_DEPTH_PROVINCES:break
+                    e_sids=list(dict.fromkeys(m.state_of.get(p) for p in queue if m.state_of.get(p) is not None))
                     if e_sids:row['enemy_states']=[self.state_name(s) for s in e_sids[:8]]
-                    ports=[dict(state=self.state_name(m.state_of.get(p)),province=p,holder=ctrl.get(p),level=lvl,**({'damaged_to':ok} if ok<lvl else {})) for p in sorted(seen_e) if 'naval_base' in pb.get(p,{}) for lvl,ok in (pb[p]['naval_base'],)]
+                    if len(e_sids)>8:row['enemy_states_cut']=self._cut(len(e_sids),8)
+                    ports=[dict(state=self.state_name(m.state_of.get(p)),province=p,holder=ctrl.get(p),level=lvl,**({'damaged_to':ok} if ok<lvl else {})) for p in sorted((p for p in queue if 'naval_base' in pb.get(p,{})),key=lambda p:(steps[p],-pb[p]['naval_base'][0],p)) for lvl,ok in (pb[p]['naval_base'],)]
                     if ports:row['enemy_ports']=ports[:6]
+                    if len(ports)>6:row['enemy_ports_cut']=self._cut(len(ports),6)
                 enemy_fronts.append(row)
-            t_row=dict(name=names[0] if names else f'theatre {identifier(t)}',enemy_fronts=enemy_fronts,army_groups=[dict(name=g.get('name'),**({'commander':resolve_cmd(g)} if resolve_cmd(g) else {}),**self._group_extra(g,group_orders.get(identifier(g)),front_enemies),armies=[parent_name for parent_name in [groups[identifier(r)].get('name') for r in g.blocks('orders_group') if identifier(r) in groups]]) for g in army_groups.values()],armies=armies,unassigned_divisions=unassigned)
-            if len(armies)<armies_total:t_row.update(armies_total=armies_total,armies_shown=len(armies))
+            t_row=dict(name=t_name,enemy_fronts=enemy_fronts,army_groups=[dict(name=g.get('name'),**({'commander':resolve_cmd(g)} if resolve_cmd(g) else {}),**self._group_extra(g,group_orders.get(identifier(g))),armies=[parent_name for parent_name in [groups[identifier(r)].get('name') for r in g.blocks('orders_group') if identifier(r) in groups]]) for g in army_groups.values()],armies=armies,unassigned_divisions=unassigned)
+            if len(hostile)>len(enemy_fronts):t_row['enemy_fronts_cut']=self._cut(len(hostile),len(enemy_fronts))
+            # armies_total / armies_shown are the older keys; armies_cut is the shape data.lists_cut reports.
+            if len(armies)<armies_total:t_row.update(armies_total=armies_total,armies_shown=len(armies),armies_cut=self._cut(armies_total,len(armies)))
             result.append(t_row)
         ep=self.enemy_pockets(tag) if m is not None and enemies else []
-        out=dict(tag=tag,layout_present=theatres is not None,theatres=result,evidence='country/theatres orders_group, order_instance and front, plus root combat/land_combat. commander = assigned general or field marshal from character_manager (name, role, skill, top localized traits; full officer roster and stats in hoi4_get_country_details(fields=["army"])); omitted when no commander is assigned. execution_mode = battleplan execution stance (Careful/Balanced/Aggressive; execution_type_code for any other saved integer); training = true when the army is running Exercise; combat = ongoing land battles involving the army\'s divisions (ongoing battles may not yet be reflected in war_relation casualties). located_in = where the army\'s divisions stand now (division location; controlled_by when the province is not the player\'s). encirclement (indicator, from province control and the map): cut_off_divisions = divisions standing on land cut off from their side\'s capital or enclosed in a small closed capital pocket (<=25 provinces, no neutral escape); enemy_pockets (top level, when present) lists closed pockets of enemy divisions touching your fronts (with enemy_divisions, capitals_in_pocket, port_in_pocket). A new pocket may still show high saved supply_pct, which lags. orders[].target_region is the saved name of what the order aims at, NOT where the army is; when an order has a province path without states or unique name, states and target_region are derived from the map. our_power/enemy_power/power_ratio are the save\'s planning estimates for the order, not observed combat. facing = at-war countries on the army order front; enemy_fronts = theatre front segments bordering at-war countries (with states, enemy_states and enemy_ports when the map is available). condition: supply_pct = saved army_current_supply_ratio/max_supply (low below 75; low_supply_divisions and out_of_supply_divisions are 0 when the values were saved and none qualifies, absent when they were not saved); organisation is the raw saved value without the template maximum. Province arrays are omitted; use hoi4_inspect_country_section(section="theatres") for raw data.')
-        if ep:out['enemy_pockets']=ep
+        # An empty list says the save shows no theatre: not sent when the block is missing or a filter matched nothing.
+        out=dict(tag=tag,layout_present=theatres is not None,theatres=result if result or (theatres is not None and not detail) else None)
+        if detail:
+            if want_theatre:out['theatre_filter']=', '.join(want_theatre)
+            if want_army:out['army_filter']=', '.join(want_army)
+            # theatres_truncated=False: fewer theatres than theatres_total is the caller's filter, not a cut.
+            out.update(theatres_total=len(theatre_names),theatres_shown=len(result),theatres_truncated=False)
+            if not result:out['match']='no theatre'+(' or army' if want_army else '')+' name contains the filter text; omit the filter for all of them'+(f'. Theatres: {", ".join(theatre_names[:30])}' if theatre_names else '')
+        out['evidence']=self._theatre_evidence(result,ep,theatres is not None)
+        if ep:
+            shown=self.DETAIL_ROWS if detail else self.ENEMY_POCKETS_SHOWN
+            out['enemy_pockets']=ep[:shown]
+            if len(ep)>shown:out['enemy_pockets_cut']=self._cut(len(ep),shown)
         return out
 
+    # How many enemy provinces behind a front are searched for enemy_states and enemy_ports.
+    FRONT_DEPTH_PROVINCES=120
+
     @staticmethod
-    def _group_extra(g,orders,front_enemies):
+    def _theatre_evidence(theatres,enemy_pockets,layout_present):
+        """The legend of hoi4_get_army_theatres: only the sentences whose fields are in this answer, so an
+        answer without theatres is not mostly explanation."""
+        if not theatres:
+            return 'country/theatres: '+('no theatre to list (none is saved, or none matches the filter).' if layout_present else 'the save holds no theatres block for this country, so no fronts or armies can be listed.')
+        armies=[a for t in theatres for a in t['armies']];groups=[g for t in theatres for g in t['army_groups']]
+        def has(key,rows=None):return any(r.get(key) not in (None,[],{}) for r in (armies if rows is None else rows))
+        cut=any(k.endswith('_cut') for t in theatres for r in [t]+t['armies']+t['enemy_fronts'] for k in r) or any('pockets_cut' in (a.get('encirclement') or {}) for a in armies)
+        parts=['country/theatres orders_group, order_instance and front, plus root combat/land_combat.']
+        if has('commander') or has('commander',groups):parts.append('commander = assigned general or field marshal from character_manager (name, role, skill, top traits; full roster in hoi4_get_country_details(fields=["army"])); omitted when none is assigned.')
+        if any(has(k) or has(k,groups) for k in ('execution_mode','execution_type_code','training')):parts.append('execution_mode = battleplan stance (Careful/Balanced/Aggressive; execution_type_code for any other saved integer); training = true while the army runs Exercise.')
+        if has('combat'):parts.append('combat = ongoing land battles of the army\'s divisions (they may not yet show in war_relation casualties).')
+        if has('located_in'):parts.append('located_in = where the army\'s divisions stand now (controlled_by when the province is not the player\'s).')
+        if has('encirclement'):parts.append('encirclement (indicator from province control and the map): cut_off_divisions = divisions on land that enemy-held land closes off from their side\'s capital, or in a small closed capital pocket (<=25 provinces). Land with a neutral neighbour or with no enemy beside it (an island, an overseas holding) is not counted; land of subjects, overlords, faction members and countries granting military access is friendly. A new pocket may still show high saved supply_pct, which lags.')
+        if enemy_pockets:parts.append('enemy_pockets (top level) = closed pockets of enemy divisions touching your fronts.')
+        if has('orders') or has('orders_from_army_group') or has('orders',groups):parts.append('orders[].target_region is the saved name of what the order aims at, NOT where the army is; for an order with only a province path, states and target_region are derived from the map.')
+        if has('our_power') or has('enemy_power') or has('our_power',groups):parts.append('our_power/enemy_power/power_ratio are the save\'s planning estimates, not observed combat.')
+        if has('facing') or has('facing',groups):parts.append('facing = at-war countries on the army order front.')
+        if any(t['enemy_fronts'] for t in theatres):parts.append('enemy_fronts = theatre front segments bordering at-war countries (with the map: enemy_states and enemy_ports behind the front, nearest first).')
+        if has('condition'):parts.append('condition: supply_pct = saved army_current_supply_ratio/max_supply (low below 75; low_supply_divisions and out_of_supply_divisions are 0 when saved and none qualifies, absent when not saved); organisation is the raw saved value, not a share of the template maximum.')
+        if cut:parts.append('A list that was shortened has a *_cut entry beside it (total, returned); armies keeps the largest armies of each theatre.')
+        parts.append('Raw data: hoi4_inspect_country_section(section="theatres").')
+        return ' '.join(parts)
+
+    @staticmethod
+    def _group_extra(g,orders):
+        """Order, stance and planning power of an army group; orders = read_orders() of the group or None."""
         out=Intelligence._exec_fields(g)
-        if orders and orders[0]:out['orders']=orders[0]
+        if orders and orders[0]:
+            out['orders']=orders[0]
+            if orders[2]>len(orders[0]):out['orders_cut']=Intelligence._cut(orders[2],len(orders[0]))
         if orders and orders[1]:out['facing']=sorted(orders[1])
         our,enemy=number(g.get('our_power')),number(g.get('enemy_power'))
         if our is not None:out['our_power']=round(our,1)
@@ -4063,68 +5050,123 @@ class Intelligence:
         for b in self.root.blocks('faction')+blocks(self.root.block('factions'),'faction'):
             # Same label as hoi4_get_wars when the save keeps only a faction template.
             factions.append(dict(name=b.get('name') or faction_label(b),ideology=b.get('ideology'),members=bare(b.block('members'))))
-        for b in self.root.blocks('active_war')+blocks(self.root.block('diplomacy'),'active_war'):
-            wars.append(dict(name=b.get('name'),main_attacker=b.get('original_attacker'),attackers=bare(b.block('attackers')),defenders=bare(b.block('defenders'))))
-        wt=self.world_tension();tension=wt['pct']/100 if wt else None
+        wt=self.world_tension()
         player_wars=None
         try:
             # Each pair is saved once, in the block of `first`: read every country's relations.
             tag,_=self.country();player_wars=[keyed('opponent',b if a==tag else a,w) for (a,b,_start),w in self._war_relation_records().items() if tag in (a,b)]
         except CopilotError:pass
-        if not wars:
-            # 1.19 saves have no active_war block; derive grouped sides from war_relations.
-            try:wars=[dict(name=w['name'],start_date=w['start_date'],attackers=[m['tag'] for m in w.get('attackers',{}).get('members',[])],defenders=[m['tag'] for m in w.get('defenders',{}).get('members',[])],roles_known=w['roles_known'],derived_from='war_relations') for w in self.wars(player_required=False)['wars']]
-            except CopilotError:pass
-        return dict(player=self.root.get('player'),date=self.root.get('date'),game_version=self.root.get('version'),world_tension_raw=tension,world_tension_pct=percentage(tension),world_tension=wt,factions=bounded(factions,limit),active_wars=bounded(wars,limit) if wars else None,player_war_relations=player_wars,country_tags=bounded([k for k,_ in named_children(self.root.block('countries'))],limit),enabled_mods=bare(self.root.block('mods')),enabled_dlcs=bare(self.root.block('dlcs')),coverage='Grouped wars come from active_war blocks or, when absent, are derived from bilateral war_relations (see hoi4_get_wars; roles_known false = the save does not decide who attacked, attackers/defenders are then only the two sides). player_war_relations lists every bilateral war of the saved player, also those stored in the block of the opponent. Missing mod/DLC metadata is not proof they are disabled.')
+        membership = {}
+        for faction in factions:
+            for tag in faction['members']:
+                membership.setdefault(str(tag), faction['name'])
+        wars = [roster for roster, *_ in self._war_rosters(self.root.get('player'), membership)]
+        for war in self._active_wars():
+            if not self._has_war_sides(war):
+                wars.append(dict(war, roles_known=False))
+        # A save holds a block for every releasable tag; only a tag that owns a state is a country
+        # on the map (the test hoi4_list_countries reports as exists). Player first, then save order.
+        player=self.root.get('player');states=self.root.block('states')
+        tags=[k for k,_ in named_children(self.root.block('countries'))]
+        owners={st.get('owner') for _,st in named_children(states)} if states is not None else None
+        present=sorted((k for k in tags if owners is None or k in owners or k==player),key=lambda k:k!=player)
+        return dict(player=player,date=self.root.get('date'),game_version=self.root.get('version'),world_tension_raw=wt.get('saved') if wt else None,world_tension_pct=wt.get('pct') if wt else None,world_tension=wt,factions=bounded(factions,limit),active_wars=bounded(wars,limit) if wars else None,player_war_relations=player_wars,country_tags=bounded(present,limit),country_tags_without_states=len(tags)-len(present) if owners is not None else None,enabled_mods=bare(self.root.block('mods')) if self.root.block('mods') is not None else None,enabled_dlcs=bare(self.root.block('dlcs')) if self.root.block('dlcs') is not None else None,coverage='Grouped wars come from active_war blocks or, when absent, are derived from bilateral war_relations (see hoi4_get_wars; roles_known false = the save does not decide who attacked, attackers/defenders are then only the two sides). player_war_relations lists every bilateral war of the saved player, also those stored in the block of the opponent. country_tags = tags that own at least one state, the player first; country_tags_without_states counts the other tags in the save (releasable or landless; hoi4_list_countries lists them). world_tension_raw = the value as saved, not capped at 100. Missing mod/DLC metadata is not proof they are disabled.')
 
-    def metrics(self,tag=''):
-        tag,c=self.country(tag);p=self.politics(c);l=self.logistics(tag,c)
-        army=self.army(c,1);prod=self.production(tag,c,1)
+    # Scalar numbers of the production factory summary that belong to a country's key numbers.
+    METRIC_FACTORY_KEYS=('active_military','requested_military','active_dockyards','requested_dockyards','active_civs_on_construction','coal_energy_used','coal_energy_missing')
+
+    def metrics(self,tag='',sections=None):
+        """Key numbers of one country, as numbers only: one row per country or per save stays small. The
+        explanations and per-state lists of the factory summary (how_the_game_counts, consumer_goods,
+        construction_panel) stay in the production section. sections = details() sections already built
+        for this country (politics, logistics, army, production): they are reused, not built again."""
+        tag,c=self.country(tag);have=sections or {}
+        p=have.get('politics') or self.politics(c);l=have.get('logistics') or self.logistics(tag,c)
+        army=have.get('army') or self.army(c,1);prod=have.get('production') or self.production(tag,c,1)
         xp=c.block('experience_status')
         exp={k+'_experience':round(number(value(xp,k+'_experience')),1) if number(value(xp,k+'_experience')) is not None else None for k in ('army','navy','air')}
-        return dict(tag=tag,political_power=p['political_power'],base_stability_pct=p['base_stability_pct'],base_war_support_pct=p['base_war_support_pct'],manpower_free=l['manpower_free'],fuel=l['fuel'],fuel_capacity_pct=l['fuel_capacity_pct'],convoys=l['convoys'],fielded_divisions=army['total_fielded_divisions'],**exp,**prod['factory_summary'])
+        factory=prod['factory_summary'];owned=factory.get('factories_owned')
+        out=dict(tag=tag,political_power=p['political_power'],base_stability_pct=p['base_stability_pct'],base_war_support_pct=p['base_war_support_pct'],manpower_free=l['manpower_free'],fuel=l['fuel'],fuel_capacity_pct=l['fuel_capacity_pct'],convoys=l['convoys'],fielded_divisions=army['total_fielded_divisions'],**exp)
+        out.update((k,factory.get(k)) for k in self.METRIC_FACTORY_KEYS)
+        # No deficit is a fact only when the production block was read.
+        out['resource_deficits']=factory.get('resource_deficits') if prod['layout_present'] else None
+        # Factory buildings in owned states; what the game panel counts is in the production section.
+        if owned:out['factories_owned']={k:owned.get(k) for k in ('civilian','military','dockyards')}
+        out.update((k,v) for k,v in factory.items() if k.endswith(self.METRIC_BOOKKEEPING))
+        return out
+
+    # Counters about the records behind a total: kept in a metrics row, not compared between saves.
+    METRIC_BOOKKEEPING=('_active_observed_sum','_active_missing_records')
 
     REQUEST_GAP_MIN=15;REQUEST_GAP_SHARE=0.5
+    # What the briefing alerts are derived from; `not_checked` names those the save does not hold.
+    ALERT_CHECKS=('fuel','stability','political_power','focus','production','air')
 
     def briefing(self,tag='',limit=20):
-        tag,c=self.country(tag);d=self.details(tag,['politics','logistics','focus','army','production','research','air'],limit)
-        s=d['sections'];alerts=[]
+        tag,c=self.country(tag);d=self.details(tag,['politics','logistics','focus','army','production','research'],limit)
+        s=d['sections'];alerts=[];not_checked=[]
+        # The wings are read once, all of them: the alert looks at every wing, the section shows `limit`.
+        air=self.air(c,10**6);wings=air['wings']['items']
+        s['air']=dict(air,wings=bounded(wings,limit));d['coverage']['requested_groups'].append('air')
         def alert(priority,code,title,evidence,action):alerts.append(dict(priority=priority,code=code,title=title,evidence=evidence,suggested_action=action))
         fuel=s['logistics']['fuel_capacity_pct']
-        if fuel is not None and fuel<20:alert('high','FUEL_LOW','Fuel reserve below 20% capacity',{'fuel_capacity_pct':fuel},'Inspect current fuel balance and fleet/air missions in-game before expanding operations.')
+        if fuel is None:not_checked.append('fuel')
+        elif fuel<20:alert('high','FUEL_LOW','Fuel reserve below 20% capacity',{'fuel_capacity_pct':fuel},'Inspect current fuel balance and fleet/air missions in-game before expanding operations.')
         stability=s['politics']['base_stability_pct']
-        if stability is not None and stability<40:alert('medium','BASE_STABILITY_LOW','Saved base stability is below 40%',{'base_stability_pct':stability},'Check the modified stability total and available decisions in-game; base stability alone is not the final modifier.')
+        if stability is None:not_checked.append('stability')
+        elif stability<40:alert('medium','BASE_STABILITY_LOW','Saved base stability is below 40%',{'base_stability_pct':stability},'Check the modified stability total and available decisions in-game; base stability alone is not the final modifier.')
         pp=number(s['politics']['political_power'])
-        if pp is not None and pp>=150:alert('opportunity','POLITICAL_POWER_AVAILABLE','Political Power available for a policy review',{'political_power':pp},'Review advisors and laws against the campaign objective; 150 is a review threshold, not proof a specific change is legal.')
+        if pp is None:not_checked.append('political_power')
+        elif pp>=150:alert('opportunity','POLITICAL_POWER_AVAILABLE','Political Power available for a policy review',{'political_power':pp},'Review advisors and laws against the campaign objective; 150 is a review threshold, not proof a specific change is legal.')
         f=s['focus']
-        if f['present'] and f['current'] in (None,'','none','0',0):
-            saved,cap=f.get('saved_progress_days',0),f.get('saved_progress_max_days',10)
-            alert('medium' if saved>=cap else 'info','FOCUS_SLOT_CHECK','No focus selected',{'focus_current':f['current'],'focus_layout_present':True,'saved_progress_days':saved,'saved_progress_max_days':cap,'completed_count':f['completed_count']},
-                  f'Choose the next focus. Up to {cap:g} days are saved while none is selected ({saved:g} now), so time is lost only once {cap:g} are saved.')
+        if not f['present']:not_checked.append('focus')
+        elif no_focus(f['current']):
+            # Every spelling of "no focus" banks the same saved progress; the focus section works
+            # it out for an absent `current` only, so it is read from the saved progress here.
+            game=getattr(self,'game',None)
+            cap=f.get('saved_progress_max_days')
+            if cap is None:cap=game.define_number('NFocus.MAX_SAVED_FOCUS_PROGRESS',10) if game is not None else 10
+            saved=f.get('saved_progress_days')
+            if saved is None:
+                done=number(f.get('progress_days'));saved=min(done,cap) if done is not None else None
+            # Without a saved progress value nobody can tell whether days are being lost: worth a look, not an "info".
+            now=f' ({saved:g} now)' if saved is not None else ' (how many are saved now is not in the save)'
+            alert('medium' if saved is None or saved>=cap else 'info','FOCUS_SLOT_CHECK','No focus selected',{'focus_current':f['current'],'focus_layout_present':True,'saved_progress_days':saved,'saved_progress_max_days':cap,'completed_count':f['completed_count']},
+                  f'Choose the next focus. Up to {cap:g} days are saved while none is selected{now}, so time is lost only once {cap:g} are saved.')
         factory=s['production']['factory_summary']
+        if not s['production']['layout_present']:not_checked.append('production')
         deficits=factory['resource_deficits']
         if deficits:alert('high','RESOURCE_DEFICIT','Production records unmet resources',deficits,'Review trade, production priorities, and occupation/resource access before adding factories.')
         # Requesting more factories than exist is a normal way to auto-assign new ones, so a
         # gap is not a problem. Only an extreme gap is mentioned, as neutral information.
         for active,requested,label,kind in [('active_military','requested_military','military factories','military_lines'),('active_dockyards','requested_dockyards','dockyards','naval_lines')]:
             a,r=number(factory[active]),number(factory[requested])
-            if a is None:
-                # A line without a count hides the total; the complete lines still show a gap.
-                lines=[x for x in self.production(tag,c,10**6)[kind]['items'] if number(x['active_factories']) is not None and number(x['requested_factories']) is not None]
-                if lines:a=sum(x['active_factories'] for x in lines);r=sum(x['requested_factories'] for x in lines)
+            if a is None or r is None:
+                # A line without either count hides that total; the complete lines still show a gap.
+                lines=[(number(b.get('active_factories')),number(b.get('requested_factories'))) for b in blocks(c.block('production'),kind)]
+                lines=[x for x in lines if None not in x]
+                if lines:a=sum(x[0] for x in lines);r=sum(x[1] for x in lines)
             if a is not None and r is not None and r-a>=self.REQUEST_GAP_MIN and a<r*self.REQUEST_GAP_SHARE:alert('info','FACTORY_REQUEST_FAR_ABOVE_ACTIVE',f'Requested {label} are far above those working',{'working':a,'requested':r},'Information only: requesting more than exist is a common, deliberate way to auto-assign new factories. No action implied.')
-        air=self.air(c,200)
-        low_wings=[dict(name=x.get('name'),aircraft=x.get('count'),saved_effectiveness_pct=x.get('effectiveness_pct'),strategic_region=x.get('mission',{}).get('strategic_region')) for x in air['wings']['items'] if x.get('mission',{}).get('active')=='yes' and number(x.get('effectiveness_pct')) is not None and x['effectiveness_pct']<50]
-        if low_wings:alert('medium','AIR_MISSION_EFFECTIVENESS_LOW','Active wings have saved mission effectiveness below 50%',{'wings':low_wings},'Check range coverage, airbase and mission conditions in-game. The saved value alone does not identify the cause.')
+        if not air['layout_present']:not_checked.append('air')
+        low=sorted((x for x in wings if x.get('mission',{}).get('active')=='yes' and number(x.get('effectiveness_pct')) is not None and x['effectiveness_pct']<50),key=lambda x:x['effectiveness_pct'])
+        if low:
+            # The worst wings, at most `limit`; low_wings is how many there are.
+            evidence={'low_wings':len(low),'wings':[dict(name=x.get('name'),aircraft=x.get('count'),saved_effectiveness_pct=x.get('effectiveness_pct'),strategic_region=x.get('mission',{}).get('strategic_region')) for x in low[:limit]]}
+            if len(low)>limit:evidence['wings_cut']=self._cut(len(low),limit)
+            alert('medium','AIR_MISSION_EFFECTIVENESS_LOW','Active wings have saved mission effectiveness below 50%',evidence,'Check range coverage, airbase and mission conditions in-game. The saved value alone does not identify the cause.')
         alerts.sort(key=lambda x:{'high':0,'medium':1,'opportunity':2,'info':3}.get(x['priority'],4))
-        # "No alerts" must stay visible: an empty collection is dropped by the compact
-        # serializer, and a missing key would otherwise read as "unknown" when there are zero alerts.
+        # "No alerts" must stay visible: an empty collection is dropped by the compact serializer,
+        # and a missing key would read as "unknown". It is only said when at least one check had
+        # data; the checks without data are named, so "none" never covers a check that did not run.
         alert_rows=bounded(alerts,limit)
-        if not alerts:alert_rows['none']=True
-        return dict(tag=tag,name=self.country_name(tag),faction=self.faction_of(tag),in_faction=self.faction_of(tag) is not None,alerts=alert_rows,metrics=self.metrics(tag),focus=s['focus'],sections=d['sections'],next_checks=['Confirm date and save age before acting.','Match priorities to the player’s objective, opponent, and in-game supply/air picture.','Check the in-game map for live frontlines; a save is a point-in-time snapshot, not a live map.'],thresholds='Fuel 20%, base stability 40%, PP 150 and active-wing saved effectiveness 50% are advice conventions in code, not engine legality rules. Requested factories above working ones are reported only as info, and only when fewer than half of at least 15 extra requested are working.',coverage=d['coverage'])
+        if not alerts and len(not_checked)<len(self.ALERT_CHECKS):alert_rows['none']=True
+        if not_checked:alert_rows['not_checked']=not_checked
+        return dict(tag=tag,name=self.country_name(tag),faction=self.faction_of(tag),in_faction=self.faction_of(tag) is not None,alerts=alert_rows,metrics=self.metrics(tag,s),focus=s['focus'],sections=d['sections'],next_checks=['Confirm date and save age before acting.','Match priorities to the player’s objective, opponent, and in-game supply/air picture.','Check the in-game map for live frontlines; a save is a point-in-time snapshot, not a live map.'],thresholds='Fuel 20%, base stability 40%, PP 150 and active-wing saved effectiveness 50% are advice conventions in code, not engine legality rules. Requested factories above working ones are reported only as info, and only when fewer than half of at least 15 extra requested are working. alerts.none = no check that had data raised an alert; alerts.not_checked names the checks whose values the save does not hold for this country.',coverage=d['coverage'])
 
 
-def compare_snapshots(before: Snapshot, after: Snapshot,tag=''):
+def compare_snapshots(before: Snapshot, after: Snapshot,tag='',debug=False):
+    """What changed for `tag` between two saves of one campaign. debug=True returns the full provenance
+    record of both saves; otherwise before/after name the file, date, player and age."""
     a=Intelligence(before);b=Intelligence(after)
     tag=tag or after.root.get('player') or ''
     same_campaign='Compare two saves of the same campaign: hoi4_list_saves lists the available saves with their dates; pass the earlier one as before_save (previous_save in the briefing).'
@@ -4139,10 +5181,19 @@ def compare_snapshots(before: Snapshot, after: Snapshot,tag=''):
     before_id,after_id=before.root.get('game_unique_id'),after.root.get('game_unique_id')
     if before_id is not None and after_id is not None and before_id!=after_id:
         raise CopilotError('CAMPAIGN_MISMATCH','Saves have different game_unique_id values.',same_campaign)
+    same_id=before_id is not None and after_id is not None
     warnings=[]
-    for key in ('mods','dlcs'):
-        if bare(before.root.block(key))!=bare(after.root.block(key)):
-            raise CopilotError('CAMPAIGN_MISMATCH',f'Saved {key} lists differ.',same_campaign)
+    if not same_id:warnings.append('At least one save has no game_unique_id: player and game version match, but that both saves belong to one campaign could not be confirmed.')
+    # With a common campaign id a changed mod or DLC list is a change inside the campaign (a mod
+    # or a music pack switched on), and the same list in another order is no change at all.
+    # Without the id the lists are the only other sign of identity, so a difference is refused.
+    for key,label in (('mods','Mods'),('dlcs','DLCs')):
+        was=[str(x) for x in bare(before.root.block(key))];now=[str(x) for x in bare(after.root.block(key))]
+        added=[x for x in now if x not in was];removed=[x for x in was if x not in now]
+        if not (added or removed):continue
+        if not same_id:raise CopilotError('CAMPAIGN_MISMATCH',f'Saved {key} lists differ and the saves share no game_unique_id.',same_campaign)
+        change='; '.join(f'{word} {", ".join(names[:5])}'+(f' and {len(names)-5} more' if len(names)>5 else '') for word,names in (('added',added),('removed',removed)) if names)
+        warnings.append(f'{label} changed between the saves ({change}): a difference in the numbers can come from that.')
     def metrics_of(intel,snapshot,role):
         # Name the save that lacks the country: "the selected save" is ambiguous with two saves.
         try:return intel.metrics(tag)
@@ -4160,5 +5211,29 @@ def compare_snapshots(before: Snapshot, after: Snapshot,tag=''):
     a_date,b_date=date_key(before.root.get('date')),date_key(after.root.get('date'))
     if a_date and b_date and a_date>b_date:
         warnings.append('before has a later in-game date than after; deltas still mean after minus before, not chronological progress.')
+    def numbers_of(m):
+        """A metrics() result as one flat name -> value map: a nested block of numbers (factories_owned,
+        resource_deficits) becomes dotted names, so its numbers are compared too."""
+        out={}
+        for k,v in m.items():
+            if k=='tag' or k.endswith(Intelligence.METRIC_BOOKKEEPING):continue
+            if isinstance(v,dict):out.update((f'{k}.{kk}',vv) for kk,vv in v.items() if not isinstance(vv,(dict,list)))
+            else:out[k]=v
+        return out
+    an,bn=numbers_of(am),numbers_of(bm)
+    # A resource with a deficit in one save only: the other save has none (0) when its production
+    # block was read, and stays unknown when it was not.
+    for mine,other,m in ((an,bn,am),(bn,an,bm)):
+        if isinstance(m.get('resource_deficits'),dict):
+            for k in [k for k in other if k.startswith('resource_deficits.')]:mine.setdefault(k,0)
+    rows=[]
+    for k in list(bn)+[k for k in an if k not in bn]:
+        x,y=an.get(k),bn.get(k)
+        # Unknown in both saves: a row that holds only a name tells nothing.
+        if x is None and y is None:continue
+        rows.append(dict(metric=k,before=x,after=y,delta=round(number(y)-number(x),3) if number(x) is not None and number(y) is not None else None))
+    def save_of(snapshot):
+        full=snapshot.provenance()
+        return full if debug else {k:full.get(k) for k in ('save_id','filename','date','player','age_seconds')}
     af=a.focus(a.country(tag)[1]);bf=b.focus(b.country(tag)[1])
-    return dict(tag=tag,before=before.provenance(),after=after.provenance(),metrics=[dict(metric=k,before=am.get(k),after=bm.get(k),delta=round(bm[k]-am[k],3) if number(am.get(k)) is not None and number(bm.get(k)) is not None else None) for k in bm if k!='tag' and not isinstance(bm[k],dict)],new_completed_focuses=[x for x in bf['completed'] if x not in af['completed']],warnings=warnings,comparison_scope='Same player/version and available mod/DLC metadata; campaign identity cannot be guaranteed when the save omits a unique campaign ID. No per-day rates are inferred.')
+    return dict(tag=tag,before=save_of(before),after=save_of(after),metrics=rows,new_completed_focuses=[x for x in bf['completed'] if x not in af['completed']],warnings=warnings,comparison_scope='Same player and game version, and the same game_unique_id when both saves carry one (a changed mod or DLC list is then a warning; without a common id it is refused). metrics lists every key number known in at least one of the saves: factories_owned.* are factory buildings in owned states, resource_deficits.* unmet resource needs. No per-day rates are inferred.')

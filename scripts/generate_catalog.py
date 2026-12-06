@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# HOI4 Co-Pilot — Copyright (c) 2026 ghosttown256
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE.
 """Write docs/tool-catalog.json (the tool definitions exactly as a client receives them)
 and refresh the tool table between the TOOLS markers in README.md."""
 import asyncio
@@ -43,12 +45,12 @@ def readme_table():
 
 def main():
     data=asyncio.run(catalog())
-    (ROOT/'docs/tool-catalog.json').write_text(json.dumps(data,indent=2,ensure_ascii=False)+'\n')
+    (ROOT/'docs/tool-catalog.json').write_text(json.dumps(data,indent=2,ensure_ascii=False)+'\n', encoding='utf-8', newline='\n')
     readme=ROOT/'README.md';text=readme.read_text(encoding='utf-8');updated=False
     if BEGIN in text and END in text:
         head,rest=text.split(BEGIN,1);_,tail=rest.split(END,1)
         new=head+BEGIN+'\n'+readme_table()+'\n'+END+tail
-        if new!=text:readme.write_text(new,encoding='utf-8')
+        if new!=text:readme.write_text(new,encoding='utf-8',newline='\n')
         updated=True
     print(json.dumps({'version':__version__,'tools':len(data['tools']),'resources':len(data['resources']),'prompts':len(data['prompts']),'readme_table':updated}))
 

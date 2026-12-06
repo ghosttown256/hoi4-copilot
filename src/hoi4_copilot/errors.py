@@ -1,3 +1,5 @@
+# HOI4 Co-Pilot — Copyright (c) 2026 ghosttown256
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE.
 class CopilotError(Exception):
     """A failure the model can act on: a stable code, what went wrong, what to do next.
 

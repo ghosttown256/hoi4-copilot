@@ -1,0 +1,7 @@
+# Text is stored with LF line endings and checked out the same way on every system,
+# so file contents (and anything derived from them) are identical on Windows and macOS.
+* text=auto eol=lf
+# Windows batch files need CRLF to run reliably. They are stored with CRLF and never
+# converted, so every checkout, patch and downloaded ZIP carries the same bytes.
+*.bat -text whitespace=cr-at-eol
+*.zip binary

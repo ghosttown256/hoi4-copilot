@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Mondays: notices a new MCP SDK or Python release that breaks the "newest packages" job.
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  install-and-test:
+    # Installs exactly as a player does (scripts/install.py with the hash-checked requirements.lock),
+    # then runs the whole test suite in that installation.
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        python: ["3.11", "3.15"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install as a player (creates .venv, installs the tested packages, runs the stdio self-test)
+        run: python scripts/install.py --connect none
+      - name: Find the installed Python
+        run: echo "VENV_PYTHON=$(python -c "import sys; sys.path.insert(0, 'scripts'); import install; print(install.venv_python().as_posix())")" >> "$GITHUB_ENV"
+      - name: Run the test suite
+        run: |
+          "$VENV_PYTHON" -m pip install "pytest>=8"
+          "$VENV_PYTHON" -m pytest
+      - name: Check the generated files and the release rules
+        run: |
+          "$VENV_PYTHON" scripts/generate_catalog.py
+          git diff --exit-code -- README.md docs/tool-catalog.json
+          "$VENV_PYTHON" scripts/release.py --check
+
+  player-zip:
+    # What a player gets: builds the ZIP, unpacks it into a folder with spaces in its name and installs
+    # from it with the starter for the system (install-windows.bat, install-macos.command). Then it
+    # installs again over an environment that cannot be used, which has to be kept, and runs the command
+    # the installer printed for a user folder in another place. scripts/check_player_zip.py does the work
+    # and runs the same way on a developer's computer.
+    name: Player ZIP / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: Install the project (building the ZIP runs the release check first)
+        run: python -m pip install .
+      - name: Build the player ZIP, unpack it and install from it as a player does
+        run: python scripts/check_player_zip.py
+
+  sdk-range:
+    # Keeps the dependency range in pyproject.toml honest: the oldest allowed MCP SDK and the newest one.
+    name: MCP SDK ${{ matrix.sdk }} / Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { sdk: "oldest allowed (1.30.0)", requirement: "mcp==1.30.0", python: "3.11" }
+          - { sdk: "newest 1.x", requirement: "mcp>=1.30,<2", python: "3.15" }
+          - { sdk: "newest", requirement: "mcp>=1.30,<3", python: "3.15" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install with this SDK
+        run: python -m pip install --upgrade "${{ matrix.requirement }}" "pytest>=8" .
+      - name: Test suite and stdio self-test
+        run: |
+          python -m pytest
+          python scripts/smoke_test.py --synthetic

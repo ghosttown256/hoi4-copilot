@@ -1,7 +1,12 @@
+# HOI4 Co-Pilot — Copyright (c) 2026 ghosttown256
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE.
 """Lazy span parser: preserves duplicate keys and bare lists without building a full save AST.
 
 Only immediate children are indexed. Nested blocks retain spans into the same
 immutable string and are expanded on demand. Quoted/comment braces are ignored.
+
+A key that is repeated in one block: values() and blocks() return every occurrence in
+file order; get(), block() and scalars() all return the first one.
 """
 from __future__ import annotations
 
@@ -17,12 +22,34 @@ OPERATORS = ('=', '==', '<', '>', '<=', '>=', '!=')
 _STRING = r'"(?:[^"\\]++|\\.)*+"'
 # A bare token may contain '!' as long as it does not start the operator '!='.
 _BARE = r'(?=[^\s{}=<>!#"]|!(?!=))[^\s{}=<>!#"]*+(?:!(?!=)[^\s{}=<>!#"]*+)*+'
-TOKEN = re.compile(r'\s+|#[^\r\n]*|' + _STRING + r'|[{}]|==|<=|>=|!=|[=<>]|' + _BARE, re.S)
+# The same token without possessive repeats, for CPython 3.11.0 to 3.11.4: their regex engine
+# continues behind a lookahead that fails inside a possessive repeat (gh-100061), which made
+# `a!=b` one token `a!=` and a value. It keeps one backtracking record per '!' in a token.
+_BARE_PLAIN = r'(?:[^\s{}=<>!#"]+|!(?!=))+'
+
+
+def token_pattern(bare):
+    return re.compile(r'\s+|#[^\r\n]*|' + _STRING + r'|[{}]|==|<=|>=|!=|[=<>]|' + bare, re.S)
+
+
+def sound(pattern):
+    """True when the pattern keeps `!=` apart from the name in front of it."""
+    return [m.group() for m in pattern.finditer('a!=b')] == ['a', '!=', 'b']
+
+
+TOKEN = token_pattern(_BARE)
+if not sound(TOKEN):
+    TOKEN = token_pattern(_BARE_PLAIN)
 STRUCTURE = re.compile(_STRING + r'|#[^\r\n]*|[{}"]', re.S)
 NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z')
 _ESCAPED = re.compile(r'\\(["\\])')
 NUMBER_HELP = 'Tell the player that this save holds a number that cannot be read. Ask them to save again; hoi4_list_saves shows the other saves.'
 INCOMPLETE_HELP = 'Wait for the game to finish saving, then retry. If it happens again, ask the player to save again; hoi4_list_saves shows the other saves.'
+# One block may hold this many direct entries. Each entry becomes a Python object, so
+# without a bound a few megabytes of one-character entries cost gigabytes of memory.
+# The largest blocks a save is expected to hold (provinces, states) have thousands.
+MAX_BLOCK_ENTRIES = 1_000_000
+BLOCK_LIMIT_HELP = 'Tell the player that this file cannot be read as a HOI4 save. Ask them to save again; hoi4_list_saves shows the other saves.'
 
 
 def unquote(token: str) -> str:
@@ -30,7 +57,13 @@ def unquote(token: str) -> str:
     backslash, every other backslash stays as written (the engine also writes literal
     backslashes). Nothing is decoded into control characters or surrogates."""
     body = token[1:-1]
-    return _ESCAPED.sub(r'\1', body) if '\\' in body else body
+    if '\\' not in body:
+        return body
+    if '\x00' in body:
+        return _ESCAPED.sub(r'\1', body)
+    # Same result as the pattern above, without one Python object per escape: a string
+    # made of millions of escapes would otherwise cost about 50 bytes for each.
+    return body.replace('\\\\', '\x00').replace('\\"', '"').replace('\x00', '\\')
 
 
 def scalar(token: str):
@@ -54,7 +87,7 @@ def _key(token: str) -> str:
     return unquote(token) if token.startswith('"') else token
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Entry:
     key: str | None
     value: object
@@ -107,6 +140,8 @@ class Block:
             token, start, end = self._next(pos)
             if token is None:
                 break
+            if len(result) >= MAX_BLOCK_ENTRIES:
+                raise CopilotError('SAVE_BLOCK_LIMIT', f'The block that starts at character {self.start} holds more than {MAX_BLOCK_ENTRIES:,} entries, which no HOI4 save is expected to have.', BLOCK_LIMIT_HELP)
             if token == '{':
                 close = self._block_end(start)
                 result.append(Entry(None, Block(text, end, close)))
@@ -158,7 +193,12 @@ class Block:
         return [x.value for x in self.entries() if x.key is None and not isinstance(x.value, Block)]
 
     def scalars(self):
-        return {x.key: x.value for x in self.entries() if x.key is not None and not isinstance(x.value, Block)}
+        """Every scalar of the block by key. A repeated key keeps its first value, as get() does."""
+        result = {}
+        for x in self.entries():
+            if x.key is not None and not isinstance(x.value, Block):
+                result.setdefault(x.key, x.value)
+        return result
 
 
 def child(parent: Block | None, key: str) -> Block | None:
@@ -178,9 +218,15 @@ def parse(text: str) -> Block:
     # The byte-order mark and the HOI4txt header are skipped, not cut off: positions in
     # error messages are then positions in the file, and a large save is not copied.
     start = 1 if text.startswith('\ufeff') else 0
-    if text.startswith('HOI4txt', start):
+    is_save = text.startswith('HOI4txt', start)
+    if is_save:
         start += 7
     root = Block(text, start)
-    root.entries()  # Validate the outer structure before publishing a snapshot.
+    entries = root.entries()  # Validate the outer structure before publishing a snapshot.
+    # Inside a block `key=` before the closing brace is an empty value. At the very end of
+    # a save it means the file stops in the middle of an entry. Game script has no header
+    # and keeps the lenient reading.
+    if is_save and entries and entries[-1].key is not None and entries[-1].value is None:
+        raise CopilotError('SAVE_INCOMPLETE', f'The save ends right after "{entries[-1].key}{entries[-1].operator}": its value was never written.', INCOMPLETE_HELP)
     return root
 

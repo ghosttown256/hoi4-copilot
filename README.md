@@ -1,104 +1,81 @@
 # HOI4 Co-Pilot
 
-Read-only campaign intelligence MCP server for **Hearts of Iron IV** (HOI4).
+Ask an AI assistant about **your own** Hearts of Iron IV campaign, and get answers that
+come from your save file and your installed game instead of from the model's memory.
 
-It reads your newest HOI4 text save file alongside the installed game's script files, map data, and English localisation so an AI assistant (such as Claude Desktop, Claude Code, OpenAI Codex, ChatGPT, Antigravity, or any stdio MCP client) can give accurate, save-grounded advice about wars, fronts, supply, production, focuses, decisions, doctrines, straits, and peace conferences. The MCP server itself never modifies your game, settings, or save files — it only requires you to enable text saves once (`save_as_binary=no` in `settings.txt`) so HOI4 writes readable non-Ironman saves.
+> *"Brief me on my latest save. Where is my supply worst, which focus can I take next,
+> and how are my wars going?"*
 
-Version **1.0.0** · [GNU AGPL v3](LICENSE) · [Changelog](CHANGELOG.md)
+Co-Pilot is a small program that runs on your computer. Your assistant (Claude Desktop,
+Claude Code, Codex and other apps that support local MCP servers) starts it and asks it
+questions; Co-Pilot reads your newest save and the game's own rule files and answers
+with names and numbers. It only reads. It cannot change your game, your saves or your
+settings.
 
----
+**Windows, macOS and Linux** · Python 3.11 or newer · [Changelog](CHANGELOG.md) ·
+[License: AGPL-3.0](LICENSE)
 
-## Highlights
+## Install
 
-- **27 read-only MCP tools** covering wars, fronts, supply hubs/railways, building slots, resources, production, navy, sea control, closed straits/canals, air balance, research, advisors, doctrines, subjects, intelligence, and peace conferences.
-- **Reads your installed game rules directly** (`common/`, `events/`, `map/`, `localisation/`) instead of relying on stale LLM memory.
-- **Strict honesty contract**: missing or unverified fields are reported as `unknown` rather than silently guessed as `0`. Every save-backed response starts with the save filename, in-game date, and save age.
-- **Built for both fast and frontier models**: forgiving country-name resolution (tags, in-game names, cosmetic tags, typos), automatic response-budget clamping, flat JSON schemas, and structured error recovery.
-- **Companion AI skill included** (`skills/hoi4-play-advisor`).
+About ten minutes. You need the game, an assistant app and Python.
 
----
+| | Windows | macOS |
+|---|---|---|
+| **1. Python** | Install it from [python.org](https://www.python.org/downloads/) | Install it from [python.org](https://www.python.org/downloads/) |
+| **2. Co-Pilot** | [Download the ZIP](https://github.com/ghosttown256/hoi4-copilot/archive/refs/heads/main.zip) and extract it to a folder you keep, such as `C:\HOI4-Copilot` | [Download the ZIP](https://github.com/ghosttown256/hoi4-copilot/archive/refs/heads/main.zip), unpack it and move the folder somewhere it can stay |
+| **3. Installer** | Double-click `install-windows.bat` | Double-click `install-macos.command` |
+| **Full guide** | **[Install on Windows](docs/WINDOWS.md)** | **[Install on macOS](docs/MACOS.md)** |
 
-## Platform & Save Requirements
+The installer sets up a private Python environment inside the folder, tests itself on a
+bundled sample campaign, tells you whether it found your game and your saves, and
+connects Claude Desktop for you (or prints the one line to paste for other apps).
 
-- **OS & Game Version:** Windows, Linux, and macOS (developed and battle-tested on macOS with Python 3.15 and HOI4 `v1.19.3`; cross-platform Steam/Paradox paths and `>=3.11` Python support included). Older HOI4 versions (such as `1.16` or `1.17`) are untested: core save and game-file reading is generic, while newer mechanics such as the reworked doctrine mastery system, naval dominance, and coal/energy may be unavailable or reported as `unknown`.
-- **Save format:** **Text saves only** (`save_as_binary=no`, non-Ironman). Binary/Ironman saves are detected and rejected cleanly rather than misread.
+Then, once: let the game write readable saves (the installer prints the command), save
+your campaign, and ask your assistant for a briefing. Ironman saves cannot be read.
 
-### Enabling text saves (one-time)
+Other apps: [Connect your assistant](docs/CLIENTS.md) · Linux, manual installation, all
+settings and troubleshooting: [Installation reference](docs/INSTALL.md)
 
-Open your HOI4 `settings.txt` (in your Paradox Interactive user data folder) and set:
+## What you can ask
 
-```text
-save_as_binary=no
-```
+- "What should I do now?" A briefing of the whole campaign with the most urgent points.
+- "Which national focuses can I start, and what does each need?"
+- "Which decisions are available, and what is blocking the others?"
+- "How are my wars going? Who has capitulated, and who is not in the war yet?"
+- "Where is my supply worst, and which hub or port is the bottleneck?"
+- "Which resources am I short of, and who could I trade with?"
+- "What is in my production lines and my construction queue?"
+- "Compare my industry and army with Germany's."
+- "What changed since my previous save?"
+- "Can my fleet pass the Bosporus right now?"
+- "What can I take in this peace conference, and what does it cost?"
 
-Or preview/apply safely with a backup using the CLI:
+Rules are looked up in your installed game (focus trees, decisions, technologies,
+doctrines, straits, defines), so the answers fit your game version rather than an old
+wiki page. With the optional [advisor skill](docs/CLIENTS.md#the-advisor-skill-optional-recommended)
+the assistant also knows which tool to use for which question.
 
-```sh
-hoi4-copilot configure-text-saves          # preview only
-hoi4-copilot configure-text-saves --apply  # creates a timestamped backup first
-```
+## What it reads, and what it never does
 
-*(Close HOI4 before editing `settings.txt`, then create a new non-Ironman save in-game. Note: uncompressed text saves use more disk space — typically ~50–100 MB per save instead of ~5–15 MB — and can save slightly slower in the late game. Ironman saves remain binary and unaffected, and you can revert to `save_as_binary=yes` at any time.)*
+- **Reads**: text saves (`.hoi4`) in the game's `save games` folder, the installed
+  game's rule, name and map files, and on request the game's own log files.
+- **Never**: changes a file, controls the game, attaches to the game process, takes
+  screenshots, runs other programs or opens a network connection.
+- **Unknown stays unknown.** A value the save does not contain is reported as unknown or
+  left out, never guessed and never shown as zero. A list that was shortened says so.
+- **Mods are not read.** Rules, names and the map come from the installed game folder.
+  The save of a modded campaign is still read, and every answer then says that the mod
+  files were not.
+- **Your data.** Co-Pilot answers the assistant; the assistant app sends those answers
+  to its model like the rest of the chat. They include campaign data, save file names
+  and, in the status report, folder paths.
 
----
+One command changes a game file, and only when you run it yourself:
+`hoi4-copilot configure-text-saves --apply` sets `save_as_binary=no` in the game's
+`settings.txt` after saving a copy of the file.
 
-## Quick Start
-
-### Option A: Standard Python install (Windows, Linux, macOS — Python 3.11+)
-
-Clone the repository and create a virtual environment:
-
-- **macOS / Linux:**
-  ```sh
-  git clone https://github.com/ghosttown256/hoi4-copilot.git
-  cd hoi4-copilot
-  python3 -m venv .venv
-  source .venv/bin/activate
-  pip install -e .
-  hoi4-copilot doctor
-  ```
-- **Windows (PowerShell):**
-  ```powershell
-  git clone https://github.com/ghosttown256/hoi4-copilot.git
-  cd hoi4-copilot
-  python -m venv .venv
-  .venv\Scripts\Activate.ps1
-  pip install -e .
-  hoi4-copilot doctor
-  ```
-  *(If PowerShell restricts script activation, skip `Activate.ps1` and run `.venv\Scripts\pip install -e .` and `.venv\Scripts\hoi4-copilot doctor` directly.)*
-
-Connect your MCP client (Claude Desktop, Claude Code, OpenAI Codex, ChatGPT, Antigravity, or any stdio MCP host) using the full path to your `.venv` Python:
-
-```json
-{
-  "mcpServers": {
-    "hoi4-copilot": {
-      "command": "/ABSOLUTE/PATH/TO/hoi4-copilot/.venv/bin/python",
-      "args": ["-m", "hoi4_copilot.cli", "serve"],
-      "env": {
-        "PYTHONDONTWRITEBYTECODE": "1"
-      }
-    }
-  }
-}
-```
-
-*(On Windows, point `"command"` to `C:\\path\\to\\hoi4-copilot\\.venv\\Scripts\\python.exe`.)*
-
-If your HOI4 user-data folder or Steam library is in a custom location, add `HOI4_DATA_DIR`, `HOI4_SAVE_DIRS`, or `HOI4_GAME_DIR` inside `"env"`.
-
-### Option B: macOS isolated release installer (`install.command`)
-
-On macOS with Python 3.15.2+, you can also use `./install.command` to install a hash-verified, read-only release into `~/Library/Application Support/HOI4 Copilot/releases/` and generate client config fragments automatically. See [docs/INSTALL.md](docs/INSTALL.md).
-
----
-
-## Companion Skill (Optional)
-
-- `skills/hoi4-play-advisor/`: Teaches your AI assistant how to query the 27 tools efficiently, cross-check rules from the game files instead of memory, avoid common HOI4 pitfalls (puppets outside wars, closed straits, `unknown` triggers), and reply in your language.
-
----
+What cannot be read from a save, and which numbers are estimates, is listed in
+[Known issues](docs/KNOWN-ISSUES.md).
 
 ## Tools
 
@@ -107,8 +84,8 @@ On macOS with Python 3.15.2+, you can also use `./install.command` to install a 
 |---|---|---|
 | `hoi4_get_campaign_briefing` ★ ◆ | Start here for broad questions such as "what should I do now" or "how is my campaign going". | `tag`, `save_name`, `previous_save`, `limit` |
 | `hoi4_get_country_details` ★ ◆ | One country's saved data by section. | `tag`, `fields`, `save_name`, `limit`, `debug` |
-| `hoi4_get_wars` ★ ◆ | War status: every war grouped into sides with factions, who has capitulated or is in exile, divisions fielded, casualties and kill ratio against each enemy of the player, pending wargoals, the player's subjects and faction members not in the war (allies_not_in_war), and a running peace conference (score, bids, state prices). | `tag`, `save_name` |
-| `hoi4_get_army_theatres` ◆ | Fronts and armies: theatres, army groups and armies with commander, division count and template mix, where each army stands (located_in), orders, enemies faced, enemy_fronts (states and ports), supply %, organisation, dig-in and planning power ratio. | `tag`, `save_name` |
+| `hoi4_get_wars` ★ ◆ | War status: every war grouped into sides with factions, who has capitulated or is in exile, divisions fielded, casualties against each enemy of the player and the overall kill ratio, pending wargoals, the player's subjects and faction members not in the war (allies_not_in_war), and a running peace conference (score, bids, state prices). | `tag`, `save_name` |
+| `hoi4_get_army_theatres` ◆ | Fronts and armies: theatres, army groups and armies with commander, division count and template mix, where each army stands (located_in), orders, enemies faced, enemy_fronts (states and ports), supply %, organisation, dig-in and planning power ratio. | `theatre`, `tag`, `save_name`, `limit` |
 | `hoi4_get_available_actions` ◆ | What the country can do now: decisions in the categories it can see, each with ready yes/no/unknown, failed and unknown requirements, cost, targets, max_now and active or cooldown status; the national focuses that can be started next with prerequisites, requirements, days, exclusions and what each leads to; and available laws (include="laws"). | `include`, `category`, `tag`, `save_name`, `limit` |
 | `hoi4_lookup_game_data` ★ ◆ | Rules from the installed game folder, to use instead of memory: decisions, focuses, ideas (spirits, laws), technologies (with prerequisites), events, characters, doctrines, straits (kind="adjacency_rule"), occupation laws, buildings, special projects, scripted triggers/effects, other common/ files (kind="game_definition": units, MIOs, traits, agency upgrades, modifiers, equipment), documentation, constants (kind="define") and wiki. | `query`, `kind`, `category`, `limit`, `match`, `offset`, `tag`, `save_name` |
 | `hoi4_get_states` ◆ | Named states: owner and controller (split per province when contested), port level, factories, building slots (total, used, queued, free), victory points, strategic region and the player's divisions there. | `query`, `controlled_by`, `free_slots`, `tag`, `save_name`, `limit` |
@@ -121,43 +98,53 @@ On macOS with Python 3.15.2+, you can also use `./install.command` to install a 
 | `hoi4_get_navy` | Navy: fleets and task forces with ship classes, mission, engagement rule, repair settings, where each task force is ("port: <state>" or "sea: <region>"), ships per sea region, ranges, reachable regions and the planes aboard each carrier. | `tag`, `save_name`, `limit` |
 | `hoi4_get_air_force` | Air force: wings with aircraft type and count, equipment, mission, effectiveness and base, plus region_balance: own, allied and enemy effective air superiority per strategic region. | `tag`, `save_name`, `limit` |
 | `hoi4_get_research` | Research: the technologies already researched with their level, and the project in each research slot with its saved progress. | `tag`, `save_name`, `limit` |
-| `hoi4_get_division_templates` | Division templates in use: battalions with their grid position, support companies and regimental support, and how many divisions use each template. | `tag`, `save_name`, `limit` |
+| `hoi4_get_division_templates` | Division templates in use: battalions with their grid position, support companies and regimental support, and how many fielded divisions use each template (fielded_divisions). | `tag`, `save_name`, `limit` |
 | `hoi4_get_world_overview` | The world at the saved date: the player's country, game date and version, world tension, factions with their members, active wars and the country tags present. | `save_name`, `limit` |
 | `hoi4_compare_countries` | Key numbers side by side for 1 to 12 countries from the same save: political power, stability, war support, free manpower, fuel, convoys, divisions, experience and factories. | `tags`, `save_name` |
 | `hoi4_compare_saves` | What changed between two saves of the same campaign: the difference in each key metric and the national focuses completed in between. | `before_save`, `save_name`, `tag` |
 | `hoi4_get_campaign_history` | Key metrics from the most recent saves of the current campaign (at most 8), newest file first, to show a trend. | `tag`, `save_name`, `limit` |
 | `hoi4_list_countries` ◆ | Find countries by tag or in-game name; typos are tolerated. | `query`, `save_name`, `limit`, `offset` |
-| `hoi4_list_saves` | The save files found, newest first: save id, filename, format (text, zip, binary or unreadable), size and age. | `limit` |
-| `hoi4_inspect_country_section` | Raw text of one direct block of a country in the save, in pages of 6,000 characters with next_offset. | `section`, `tag`, `save_name`, `offset` |
+| `hoi4_list_saves` ◆ | The save files found, newest first: save id, filename, format (text, zip, binary or unreadable), size and age; for a text save also the game date, player and campaign_id read from the start of the file (left out when not found there). | `limit` |
+| `hoi4_inspect_country_section` | Raw text of one direct block of a country in the save, in pages of up to 6,000 characters with next_offset. | `section`, `tag`, `save_name`, `offset` |
 | `hoi4_search_save` | Literal, case-sensitive text search inside one direct block of a country in the save. | `section`, `query`, `tag`, `save_name`, `offset`, `limit` |
-| `hoi4_get_server_status` | Diagnose the server: version, Python, the save folders and whether they exist, the save_as_binary setting (read only), whether the game files were found, capabilities and cache counters. | – |
+| `hoi4_get_server_status` ◆ | Diagnose the server: version, Python, the save folders and whether they exist, the save_as_binary setting (read only), whether the game files were found, capabilities and cache counters. | – |
 | `hoi4_read_logs` | The last lines of the game's own log files (game.log, system.log, error.log), for diagnosing crashes or script errors. | `lines` |
 
-★ entry point (hosts that defer tools are asked to keep it loaded) · ◆ in the reduced `HOI4_TOOLS=core` set (12 tools). 27 tools in total; every tool also accepts `debug=true`.
+★ entry point (hosts that defer tools are asked to keep it loaded) · ◆ in the reduced `HOI4_TOOLS=core` set (14 tools). 27 tools in total; every tool also accepts `debug=true`.
 <!-- TOOLS:END -->
 
-There are also two resources (`hoi4://status`, `hoi4://guide`) and two prompt templates (`campaign_briefing`, `campaign_debrief`). Exact schemas live in [docs/tool-catalog.json](docs/tool-catalog.json), generated from `src/hoi4_copilot/catalog.py` via `scripts/generate_catalog.py`.
-
----
-
-## Security & Read-Only Guarantee
-
-The server is **100% read-only**. It does **not** control HOI4, inject into the game process, modify saves or `settings.txt`, run shell commands, write files, or capture screenshots.
-
----
+There are also two resources (`hoi4://status`, `hoi4://guide`) and two prompt templates
+(`campaign_briefing`, `campaign_debrief`). The exact definitions an assistant receives
+are in [docs/tool-catalog.json](docs/tool-catalog.json). That file and the table above
+are generated from `src/hoi4_copilot/catalog.py` by `scripts/generate_catalog.py`.
 
 ## Documentation
 
 | Read | For |
 |---|---|
-| [CHANGELOG.md](CHANGELOG.md) | Release history |
-| [docs/INSTALL.md](docs/INSTALL.md) | Detailed installation, client setup, and custom paths |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Parser design, public API contract, and invariants |
-| [docs/SAVES-AND-ROSETTA.md](docs/SAVES-AND-ROSETTA.md) | Save formats, freshness, text saves, and macOS Rosetta notes |
-| [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) | Known gaps and unverified edge cases |
+| [Install on Windows](docs/WINDOWS.md) · [Install on macOS](docs/MACOS.md) | Step by step, from Python to the first briefing; updating and removing |
+| [Connect your assistant](docs/CLIENTS.md) | Claude Desktop, Claude Code, Codex and other apps; the advisor skill |
+| [Installation reference](docs/INSTALL.md) | What the installer does, Linux, every setting, the command line, troubleshooting |
+| [Saves](docs/SAVES-AND-ROSETTA.md) | Text and binary saves, which save is used, how fresh an answer is |
+| [Known issues](docs/KNOWN-ISSUES.md) | Estimates, values a save cannot provide, what is not read, limits |
+| [Checks that need the real game](docs/REAL-GAME-CHECKS.md) | Open questions that someone with the game can settle in a few minutes each |
+| [Architecture](docs/ARCHITECTURE.md) | How the server is built, the public interface and its rules |
+| [Audit of 1.0.0](docs/AUDIT-1.0.0.md) | Every finding of the review of version 1.0.0, what was done about it and the test that guards it |
+| [Contributing](CONTRIBUTING.md) | Running the tests, updating dependencies, making a release |
+| [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Notices](NOTICE.md) | History, reporting a vulnerability, licences and trademarks |
 
----
+## Help
 
-## Disclaimer & License
+- Installation or connection trouble: the [troubleshooting tables](docs/INSTALL.md#troubleshooting).
+- A wrong or missing value: [open an issue](https://github.com/ghosttown256/hoi4-copilot/issues)
+  with the tool or question, the in-game date, what the game shows and what Co-Pilot
+  answered. Your operating system, Python version, game version, DLC and mods help.
+- A security problem: see [SECURITY.md](SECURITY.md).
 
-Copyright (c) 2026 ghosttown256. Released under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE). Hearts of Iron IV and Clausewitz are trademarks of Paradox Interactive AB; this project is an independent fan-made tool and is not affiliated with or endorsed by Paradox Interactive.
+## License
+
+Copyright (c) 2026 ghosttown256. Released under the
+[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
+
+Hearts of Iron IV and Clausewitz are trademarks of Paradox Interactive AB. This is an
+independent fan-made tool, not affiliated with or endorsed by Paradox Interactive.

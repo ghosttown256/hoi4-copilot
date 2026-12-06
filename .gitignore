@@ -1,13 +1,30 @@
+# Created by the installer (.venv-old-*: an environment it could not use and kept)
 .venv/
+.venv-old-*/
+skill-zips/
+
+# Python
 venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
-.pytest_cache/
 build/
 dist/
-client-config/
-*.hoi4
-!tests/fixtures/campaign.hoi4
-.DS_Store
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
+# Private or local files that must never be committed
+.env
+*.hoi4
+!tests/fixtures/*.hoi4
+*.backup-*
+*.copilot-backup-*
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
