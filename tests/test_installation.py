@@ -435,10 +435,13 @@ def test_each_windows_shell_gets_its_own_literal_arguments(monkeypatch, capsys):
     executable = r'.\.venv\Scripts\hoi4-copilot.exe'
     assert lines == [
         'PowerShell:',
-        executable + " --data-dir 'D:\\My $Campaigns\\O''Brien`s saves\\' configure-text-saves --apply",
+        executable + " --data-dir 'D:\\My $Campaigns\\O''Brien`s saves' configure-text-saves --apply",
         'Command Prompt:',
-        executable + ' --data-dir "D:\\My $Campaigns\\O\'Brien`s saves\\\\" configure-text-saves --apply',
+        executable + ' --data-dir "D:\\My $Campaigns\\O\'Brien`s saves" configure-text-saves --apply',
     ]
+    # Drive roots keep their trailing backslash (no spaces, so Windows PowerShell 5.1 does not quote them).
+    assert install.cli_command('doctor', {'HOI4_DATA_DIR': 'D:\\'}, shell='powershell') == executable + " --data-dir 'D:\\' doctor"
+    assert install.cli_command('doctor', {'HOI4_DATA_DIR': 'D:\\'}, shell='cmd') == executable + ' --data-dir "D:\\\\" doctor'
 
 
 @pytest.mark.parametrize('name', ['pwsh', 'powershell'])
@@ -448,7 +451,10 @@ def test_powershell_passes_exact_arguments_to_a_native_program(name, tmp_path, m
         pytest.skip(f'{name} is unavailable')
     root = "D:\\My $Campaigns\\O'Brien`s campaign\\"
     saves = "D:\\Ali’s saves\\"
-    folders = {'HOI4_DATA_DIR': root, 'HOI4_SAVE_DIRS': saves}
+    game = "D:\\"
+    expected_root = root.rstrip('\\')
+    expected_saves = saves.rstrip('\\')
+    folders = {'HOI4_DATA_DIR': root, 'HOI4_SAVE_DIRS': saves, 'HOI4_GAME_DIR': game}
     python = "D:\\My $Campaigns\\O'Brien`s Co-Pilot\\.venv\\Scripts\\python.exe"
     with monkeypatch.context() as patch:
         patch.setattr(install, 'os', SimpleNamespace(name='nt'))
@@ -467,10 +473,10 @@ def test_powershell_passes_exact_arguments_to_a_native_program(name, tmp_path, m
     encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')  # also accepted by Windows PowerShell 5.1
     result = subprocess.run([powershell, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
                             capture_output=True, text=True, check=True, timeout=30)
-    flags = ['--env', 'HOI4_DATA_DIR=' + root, '--env', 'HOI4_SAVE_DIRS=' + saves]
+    flags = ['--env', 'HOI4_DATA_DIR=' + expected_root, '--env', 'HOI4_GAME_DIR=' + game, '--env', 'HOI4_SAVE_DIRS=' + expected_saves]
     launch = ['--', python, *install.SERVER_ARGS]
     assert [json.loads(line) for line in result.stdout.splitlines()] == [
-        ['--data-dir', root, '--save-dir', saves, 'doctor'],
+        ['--data-dir', expected_root, '--save-dir', expected_saves, 'doctor'],
         ['mcp', 'add', '--scope', 'user', *flags, 'hoi4-copilot', *launch],
         ['mcp', 'add', 'hoi4-copilot', *flags, *launch],
     ]

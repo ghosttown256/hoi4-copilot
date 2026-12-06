@@ -15,7 +15,7 @@ from hoi4_copilot.cli import text_save_settings
 from hoi4_copilot.errors import CopilotError
 from hoi4_copilot.gamefiles import game_data, state_names
 from hoi4_copilot.saves import Config
-from hoi4_copilot.service import BUG_HELP, LAYOUT_HELP, Service
+from hoi4_copilot.service import BUG_HELP, LAYOUT_HELP, Service, show_path
 
 from _builders_service import ADJACENCY_HEADER, failed, game_folder, later, map_files, ok, presenter, save_text, service, write
 
@@ -52,8 +52,8 @@ def test_status_shows_a_rejected_game_folder_and_what_an_accepted_one_holds(tmp_
     missing = tmp_path / 'Hearts of Iron IV typo'
     status = ok(from_environment(tmp_path / 'a', monkeypatch, missing), 'hoi4_get_server_status')['data']
     assert 'game_dir' not in status and status['game_files']['found'] is False
-    assert status['game_files']['rejected'] == dict(HOI4_GAME_DIR=str(missing), reason='that folder does not exist')
-    assert 'Not found' in status['game_files']['note'] and str(missing) in status['game_files']['note']
+    assert status['game_files']['rejected'] == dict(HOI4_GAME_DIR=show_path(missing), reason='that folder does not exist')
+    assert 'Not found' in status['game_files']['note'] and show_path(missing) in status['game_files']['note']
     too_deep = tmp_path / 'game' / 'common'                       # exists, but is one level too deep
     too_deep.mkdir(parents=True)
     status = ok(from_environment(tmp_path / 'b', monkeypatch, too_deep), 'hoi4_get_server_status')['data']

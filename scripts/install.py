@@ -93,6 +93,22 @@ def print_commands(render, indent):
         say(indent + render('posix'))
 
 
+def clean_windows_folder(path):
+    """Remove redundant trailing backslashes from a Windows folder path (keeping drive roots like D:\\).
+
+    Windows PowerShell 5.1 wraps native arguments that contain spaces in double quotes without
+    doubling a trailing backslash, which makes \\" swallow the next argument. Stripping redundant
+    trailing backslashes avoids that bug in both PowerShell 5.1 and PowerShell 7.
+    """
+    text = str(path)
+    stripped = text.rstrip('\\')
+    if not stripped:
+        return text
+    if len(stripped) == 2 and stripped[1] == ':' and stripped[0].isalpha():
+        return stripped + '\\'
+    return stripped
+
+
 def cli_command(command, folders=None, *, shell=None, saves=False):
     """A hoi4-copilot command as the player types it from this folder, naming the folders in use.
 
@@ -106,11 +122,13 @@ def cli_command(command, folders=None, *, shell=None, saves=False):
     folders = folders or {}
     parts = [cli_path(windows)]
     if (folders.get('HOI4_DATA_DIR') or '').strip():
-        parts += ['--data-dir', quoted(folders['HOI4_DATA_DIR'], shell)]
+        data_dir = clean_windows_folder(folders['HOI4_DATA_DIR']) if windows else folders['HOI4_DATA_DIR']
+        parts += ['--data-dir', quoted(data_dir, shell)]
     if saves:
         for folder in (folders.get('HOI4_SAVE_DIRS') or '').split(';' if windows else ':'):
             if folder.strip():
-                parts += ['--save-dir', quoted(folder, shell)]
+                value = clean_windows_folder(folder) if windows else folder
+                parts += ['--save-dir', quoted(value, shell)]
     return ' '.join(parts + [command])
 
 
@@ -612,7 +630,15 @@ def connect_json(path, python, assume_yes, app, env=None):
 
 
 def env_options(env, shell):
-    return ''.join('--env %s ' % quoted('%s=%s' % item, shell) for item in sorted((env or {}).items()))
+    parts = []
+    for name, value in sorted((env or {}).items()):
+        if shell != 'posix' and isinstance(value, str):
+            if name == 'HOI4_SAVE_DIRS':
+                value = ';'.join(clean_windows_folder(p) for p in value.split(';') if p.strip())
+            elif name in FOLDER_OPTIONS:
+                value = clean_windows_folder(value)
+        parts.append('--env %s ' % quoted('%s=%s' % (name, value), shell))
+    return ''.join(parts)
 
 
 def show_claude_code(python, env=None):

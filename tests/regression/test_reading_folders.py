@@ -13,7 +13,7 @@ import pytest
 from hoi4_copilot import saves
 from hoi4_copilot.errors import CopilotError
 from hoi4_copilot.saves import Config
-from hoi4_copilot.service import Service
+from hoi4_copilot.service import Service, show_path
 
 from _builders_reading import SAVE, STEAM_GAME, WINDOWS_GUESS, child_env, game_folder, run_python, write_save
 
@@ -193,9 +193,9 @@ def test_status_says_why_the_configured_game_folder_was_not_accepted(tmp_path, c
     assert config.game_dir is None and config.game_dir_setting == common.resolve()
     rejected = Service(config).invoke('hoi4_get_server_status')['data']['game_files']
     assert rejected['found'] is False and rejected['note'] != unset['note']
-    assert str(common.resolve()) in rejected['note'] and 'localisation' in rejected['note']
+    assert show_path(common.resolve()) in rejected['note'] and 'localisation' in rejected['note']
     # The folder one level down is the game: the note names it.
-    assert str(common.resolve() / 'Hearts of Iron IV') in rejected['note']
+    assert show_path(common.resolve() / 'Hearts of Iron IV') in rejected['note']
 
 
 # finding security-17
