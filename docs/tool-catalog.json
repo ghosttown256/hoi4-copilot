@@ -1,0 +1,1009 @@
+{
+  "version": "1.0.0",
+  "schema_version": "1.0",
+  "instructions": "Read-only Hearts of Iron IV campaign data from the player's newest save file, plus the rules of the installed game. Every result is a saved snapshot, not the live game: it starts with save (file, game date, age, stale when old), so state the date. Omit tag for the player and save_name for the newest save; country arguments take a tag or an in-game name. A missing key means unknown, never zero.\nRouting: broad advice -> hoi4_get_campaign_briefing. War status, enemies, peace conference -> hoi4_get_wars. Fronts, army positions, supply % -> hoi4_get_army_theatres, then hoi4_get_logistics. What can I do now, decisions, next focus, laws -> hoi4_get_available_actions. Any rule, cost, requirement or effect, doctrines, straits, occupation laws -> hoi4_lookup_game_data, not memory. Cores, claims -> hoi4_get_country_details fields=[\"territory\"]; doctrines & spirits -> fields=[\"doctrines\"]; agency & intel -> fields=[\"intelligence\"]; occupied states -> fields=[\"occupation\"]. Where can I build, who owns or holds a state or port, its peace price -> hoi4_get_states. Can I attack X by land -> hoi4_get_borders. Puppets -> hoi4_get_subjects. Resource deficits -> hoi4_get_resources. Sea control -> hoi4_get_sea_control; fleets -> hoi4_get_navy.\nWhen a list or note says rows were cut, ask again with a higher limit or a narrower request. Errors say what to do next. All tools are strictly read-only; no game controls, settings changes, file writes or screenshots.",
+  "core_tools": [
+    "hoi4_get_campaign_briefing",
+    "hoi4_get_country_details",
+    "hoi4_get_wars",
+    "hoi4_get_army_theatres",
+    "hoi4_get_available_actions",
+    "hoi4_lookup_game_data",
+    "hoi4_get_states",
+    "hoi4_get_borders",
+    "hoi4_get_subjects",
+    "hoi4_get_logistics",
+    "hoi4_get_resources",
+    "hoi4_list_countries"
+  ],
+  "entry_tools": [
+    "hoi4_get_campaign_briefing",
+    "hoi4_get_country_details",
+    "hoi4_get_wars",
+    "hoi4_lookup_game_data"
+  ],
+  "tools": [
+    {
+      "name": "hoi4_get_campaign_briefing",
+      "title": "Campaign briefing",
+      "description": "Start here for broad questions such as \"what should I do now\" or \"how is my campaign going\". Returns the player's priorities as alerts with the numbers behind them, core metrics (political power, stability, manpower, fuel, factories), current focus, research, a short war summary and a territory summary. previous_save adds what changed since that save. For one topic in depth use the specific tool.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "previous_save": {
+            "type": "string",
+            "description": "Earlier save (id or filename) to compare with; adds change_since_previous."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum alerts and rows (default 10, at most 20)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Campaign briefing",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "anthropic/alwaysLoad": true,
+        "antigravity/alwaysLoad": true
+      }
+    },
+    {
+      "name": "hoi4_get_country_details",
+      "title": "Country details by section",
+      "description": "One country's saved data by section. Without fields: a compact overview and section list. army: divisions, commanders; logistics: fuel, manpower, convoys; diplomacy: relations, subjects, wargoals; occupation: resistance, compliance; territory: cores, claims, coring; doctrines: Officer Corps spirits (spirits: full); intelligence: agency, operatives, cryptology. Ask only for needed sections; fields=[\"all\"] is large.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "politics",
+                "logistics",
+                "focus",
+                "diplomacy",
+                "research",
+                "army",
+                "templates",
+                "navy",
+                "air",
+                "production",
+                "occupation",
+                "territory",
+                "doctrines",
+                "advisors",
+                "political_power",
+                "special_projects",
+                "intelligence",
+                "variables",
+                "spirits",
+                "all"
+              ]
+            },
+            "description": "Sections to return, e.g. [\"territory\"] or [\"army\",\"air\"]. Omit for the overview; [\"all\"] for everything."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum rows per list inside a section (default 10, at most 200)."
+          },
+          "debug": {
+            "type": "boolean",
+            "description": "true adds full save provenance, timing and raw save keys (works on every tool). Default false."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Country details by section",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "anthropic/alwaysLoad": true,
+        "antigravity/alwaysLoad": true
+      }
+    },
+    {
+      "name": "hoi4_get_wars",
+      "title": "Wars: sides, enemies, casualties",
+      "description": "War status: every war grouped into sides with factions, who has capitulated or is in exile, divisions fielded, casualties and kill ratio against each enemy of the player, pending wargoals, the player's subjects and faction members not in the war (allies_not_in_war), and a running peace conference (score, bids, state prices). Use for \"who am I fighting\" and \"should I call X in\". For fronts and army positions use hoi4_get_army_theatres.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Wars: sides, enemies, casualties",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "anthropic/alwaysLoad": true,
+        "antigravity/alwaysLoad": true
+      }
+    },
+    {
+      "name": "hoi4_get_army_theatres",
+      "title": "Fronts and armies",
+      "description": "Fronts and armies: theatres, army groups and armies with commander, division count and template mix, where each army stands (located_in), orders, enemies faced, enemy_fronts (states and ports), supply %, organisation, dig-in and planning power ratio. Use for \"how are my fronts\", \"who commands army X\" and \"where is army X\"; for supply causes use hoi4_get_logistics.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Fronts and armies",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_available_actions",
+      "title": "Decisions and focuses available now",
+      "description": "What the country can do now: decisions in the categories it can see, each with ready yes/no/unknown, failed and unknown requirements, cost, targets, max_now and active or cooldown status; the national focuses that can be started next with prerequisites, requirements, days, exclusions and what each leads to; and available laws (include=\"laws\"). \"unknown\" means the save cannot settle a requirement, so check in game. For what a decision or focus does, use hoi4_lookup_game_data.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "include": {
+            "type": "string",
+            "enum": [
+              "all",
+              "decisions",
+              "focuses",
+              "laws"
+            ],
+            "description": "all (default), decisions, focuses, laws, or a list/comma list."
+          },
+          "category": {
+            "type": "string",
+            "description": "Only decision categories whose key or name contains this text."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum decisions (focuses: 12, or up to 30 with include=\"focuses\") (default 15, at most 80)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Decisions and focuses available now",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_lookup_game_data",
+      "title": "Game rules lookup",
+      "description": "Rules from the installed game folder, to use instead of memory: decisions, focuses, ideas (spirits, laws), technologies (with prerequisites), events, characters, doctrines, straits (kind=\"adjacency_rule\"), occupation laws, buildings, special projects, scripted triggers/effects, other common/ files (kind=\"game_definition\": units, MIOs, traits, agency upgrades, modifiers, equipment), documentation, constants (kind=\"define\") and wiki. Exact match, batch keys or up to 3 hits: full text.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Key or name fragment (or comma-separated keys), e.g. \"guerrilla\", \"SPR_\"; \"*\" with category lists it all."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "any",
+              "decision",
+              "decision_category",
+              "focus",
+              "idea",
+              "technology",
+              "event",
+              "character",
+              "doctrine",
+              "grand_doctrine",
+              "subdoctrine",
+              "doctrine_track",
+              "adjacency_rule",
+              "occupation_law",
+              "compliance_modifier",
+              "building",
+              "state_category",
+              "special_project",
+              "scripted_trigger",
+              "scripted_effect",
+              "game_definition",
+              "documentation",
+              "define",
+              "wiki"
+            ],
+            "description": "What to search; any (default) covers everything except define and wiki. doctrine covers grand doctrines, subdoctrines and tracks."
+          },
+          "category": {
+            "type": "string",
+            "description": "Category, folder or file filter, e.g. \"naval_academy_spirit\", \"navy_spirits.txt\"."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum hits (default 10, at most 200)."
+          },
+          "match": {
+            "type": "string",
+            "enum": [
+              "name",
+              "text"
+            ],
+            "description": "name (default) or text: search inside definitions, e.g. \"ruling_party = fascism\" or a flag, to find what sets or checks it."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Continue a long definition from this character (the previous answer gives definition_next_offset)."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country whose progress annotates the hits (completed focuses, active doctrines). Omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "annotations": {
+        "title": "Game rules lookup",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "anthropic/alwaysLoad": true,
+        "antigravity/alwaysLoad": true
+      }
+    },
+    {
+      "name": "hoi4_get_states",
+      "title": "States: owner, controller, building slots",
+      "description": "Named states: owner and controller (split per province when contested), port level, factories, building slots (total, used, queued, free), victory points, strategic region and the player's divisions there. free_slots=true lists the states the player holds that have free building slots, marked core, owned non-core or occupied (occupied states allow only infrastructure, supply hubs, air and naval bases and radar). controlled_by lists foreign, own and split states a country holds. Give at least one of query, controlled_by or free_slots.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "State names or ids, comma-separated, e.g. \"Suez, Cairo, Malta\" (at most 12)."
+          },
+          "controlled_by": {
+            "type": "string",
+            "description": "Country (tag or name) whose controlled states to list."
+          },
+          "free_slots": {
+            "type": "boolean",
+            "description": "true lists the states the player holds that have free building slots. Default false."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum free_slots states (default 15, at most 80)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "States: owner, controller, building slots",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_borders",
+      "title": "Land borders and attack routes",
+      "description": "Land borders from the game map and saved province control. With target: can the player reach that country by land, through which bordering states, through which subjects or faction members and whether each of them is at war with the target, the player's divisions standing there, and borders that exist only through impassable terrain. Without target: every neighbour with its relation, and allies outside the war that border the player's enemies. Sea routes and naval invasions are not covered.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "Country to reach (tag or name). Omit to list all neighbours."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Land borders and attack routes",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_subjects",
+      "title": "Subjects and puppets",
+      "description": "The overlord's subjects as compact rows: in-game name, autonomy level, whether each is in the overlord's wars (yes, partial or no), divisions, free manpower, factories, states, current focus and bordering countries. subject returns one subject in full (politics, logistics, focus, army). Defaults to the player as overlord.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "overlord_tag": {
+            "type": "string",
+            "description": "Overlord (tag or name). Omit for the player."
+          },
+          "subject": {
+            "type": "string",
+            "description": "One subject (tag or name) to return in full detail."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum subjects (default 20, at most 200)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Subjects and puppets",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_logistics",
+      "title": "Supply hubs, railways and ports",
+      "description": "Supply network from saved buildings and the game map: for each army (lowest supply first) the nearest own or allied supply hub and port in land-province steps, whether that hub has rail to a port or the capital, divisions over 4 steps from a hub, railway in the area, and damaged hubs. states adds rail, hubs, ports and your side's nearest hub for named states, enemy ones too. Use for \"why is my army out of supply\" and \"where should I build railways or supply hubs\". The game's own supply flow is not saved, so these are indicators.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "string",
+            "description": "State names or ids, comma-separated, to describe in detail."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum armies (default 10, at most 20)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Supply hubs, railways and ports",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_resources",
+      "title": "Resources: production, use, trade",
+      "description": "Resource ledger: produced, export quota, exported, imported, use by production lines, other use, net balance (negative = deficit), contributions from subjects, trade deals (partner, units, civilian factories each) and the top producing states with infrastructure and free slots. For \"where does my steel deficit come from\" and \"where should I build to get more of X\".",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "resource": {
+            "type": "string",
+            "description": "One resource name such as \"steel\". Omit for all resources."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum producing states per resource (default 8, at most 30)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Resources: production, use, trade",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_sea_control",
+      "title": "Naval dominance by sea region",
+      "description": "Naval dominance per sea region: each country's control ratio % (the figure in the in-game tooltip), dominance points, and whether it is on the player's own side, allied, enemy or neutral; plus the air balance over the same region. Without region it lists the regions where the player, allies or enemies have dominance. For fleets and where they are, use hoi4_get_navy.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string",
+            "description": "Sea region names or ids, e.g. \"Western Mediterranean\". Omit for all contested regions."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum regions (default 8, at most 30)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Naval dominance by sea region",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_production",
+      "title": "Production lines and stockpile",
+      "description": "Production: military and naval lines with factories, efficiency and output, the construction queue, a factory summary, equipment stockpile, designs and military-industrial organisations; include picks parts. For resource deficits use hoi4_get_resources; for where to build use hoi4_get_states(free_slots=true).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "factory_summary",
+                "military_lines",
+                "naval_lines",
+                "construction_queue",
+                "stockpile",
+                "equipment_designs",
+                "mios"
+              ]
+            },
+            "description": "Only these parts, e.g. [\"equipment_designs\"]. Default all."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum rows per list (default 10, at most 200)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Production lines and stockpile",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_navy",
+      "title": "Fleets and task forces",
+      "description": "Navy: fleets and task forces with ship classes, mission, engagement rule, repair settings, where each task force is (\"port: <state>\" or \"sea: <region>\"), ships per sea region, ranges, reachable regions and the planes aboard each carrier. Works for any country through tag. Same data as hoi4_get_country_details(fields=[\"navy\"]). For who controls a sea region use hoi4_get_sea_control.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum rows per list (default 5, at most 200)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Fleets and task forces",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_air_force",
+      "title": "Air wings and air balance",
+      "description": "Air force: wings with aircraft type and count, equipment, mission, effectiveness and base, plus region_balance: own, allied and enemy effective air superiority per strategic region. Same data as hoi4_get_country_details(fields=[\"air\"]).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum rows per list (default 10, at most 200)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Air wings and air balance",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_research",
+      "title": "Research and technology",
+      "description": "Research: the technologies already researched with their level, and the project in each research slot with its saved progress. Same data as hoi4_get_country_details(fields=[\"research\"]). For what a technology does or requires, use hoi4_lookup_game_data(kind=\"technology\").",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum rows per list (default 30, at most 200)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Research and technology",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_division_templates",
+      "title": "Division templates",
+      "description": "Division templates in use: battalions with their grid position, support companies and regimental support, and how many divisions use each template. Combat stats are not in the save and are not invented. Same data as hoi4_get_country_details(fields=[\"templates\"]).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum rows per list (default 10, at most 200)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Division templates",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_world_overview",
+      "title": "World overview",
+      "description": "The world at the saved date: the player's country, game date and version, world tension, factions with their members, active wars and the country tags present. Use for \"what is going on in the world\"; for the player's own wars use hoi4_get_wars.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum rows per list (default 30, at most 200)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "World overview",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_compare_countries",
+      "title": "Compare countries",
+      "description": "Key numbers side by side for 1 to 12 countries from the same save: political power, stability, war support, free manpower, fuel, convoys, divisions, experience and factories. Saved data about other countries can exceed what the player sees in game through intelligence.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Countries to compare: tags or in-game names, e.g. [\"SPR\", \"Portugal\"]."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          }
+        },
+        "required": [
+          "tags"
+        ]
+      },
+      "annotations": {
+        "title": "Compare countries",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_compare_saves",
+      "title": "What changed between two saves",
+      "description": "What changed between two saves of the same campaign: the difference in each key metric and the national focuses completed in between. It checks that both saves belong to the same campaign, player and game version. Use for \"what has changed since ...\"; take the earlier save from hoi4_list_saves.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "before_save": {
+            "type": "string",
+            "description": "The earlier save (id or filename)."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "The later save. Omit for the newest save."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          }
+        },
+        "required": [
+          "before_save"
+        ]
+      },
+      "annotations": {
+        "title": "What changed between two saves",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_campaign_history",
+      "title": "Recent saves of this campaign",
+      "description": "Key metrics from the most recent saves of the current campaign (at most 8), newest file first, to show a trend. Saves from another campaign, player or game version are skipped, and binary saves are reported as such.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum saves (default 5, at most 8)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Recent saves of this campaign",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_list_countries",
+      "title": "Find a country by name or tag",
+      "description": "Find countries by tag or in-game name; typos are tolerated. Returns tag, display name, capital and cosmetic tag. Other tools accept names directly, so use this when a name is ambiguous or for multiple tags.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Tag, name fragment, or comma list (max 250 chars)."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum countries (default 50, at most 200)."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Starting row index for paging (default 0)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Find a country by name or tag",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_list_saves",
+      "title": "List save files",
+      "description": "The save files found, newest first: save id, filename, format (text, zip, binary or unreadable), size and age. Every tool uses the newest file by default, whatever its format; binary saves cannot be read. Use to choose a save for a comparison or to check how old the newest save is.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "description": "Maximum saves (default 10, at most 200)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "List save files",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_inspect_country_section",
+      "title": "Raw country block (paged)",
+      "description": "Raw text of one direct block of a country in the save, in pages of 6,000 characters with next_offset. For data no other tool exposes. section is the exact block name as saved; \"?\" lists the blocks.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "section": {
+            "type": "string",
+            "description": "Exact name of a direct country block, e.g. \"production\"."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Character offset to continue from (next_offset of the previous page). Default 0."
+          }
+        },
+        "required": [
+          "section"
+        ]
+      },
+      "annotations": {
+        "title": "Raw country block (paged)",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_search_save",
+      "title": "Search inside a raw country block",
+      "description": "Literal, case-sensitive text search inside one direct block of a country in the save. Returns match offsets with a short preview, paged with next_offset. Use hoi4_inspect_country_section to read around a hit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "section": {
+            "type": "string",
+            "description": "Exact name of a direct country block, e.g. \"production\"."
+          },
+          "query": {
+            "type": "string",
+            "description": "Literal text to find (case-sensitive), 1-200 characters."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Country tag or in-game name (\"FRA\", \"Free France\"); omit for the player."
+          },
+          "save_name": {
+            "type": "string",
+            "description": "Save id or filename; omit for the newest save."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Character offset to continue from (next_offset of the previous page). Default 0."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum matches (default 10, at most 200)."
+          }
+        },
+        "required": [
+          "section",
+          "query"
+        ]
+      },
+      "annotations": {
+        "title": "Search inside a raw country block",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_get_server_status",
+      "title": "Server status and paths",
+      "description": "Diagnose the server: version, Python, the save folders and whether they exist, the save_as_binary setting (read only), whether the game files were found, capabilities and cache counters. Use when no saves are found, names are missing or a tool reports missing game files.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "annotations": {
+        "title": "Server status and paths",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "hoi4_read_logs",
+      "title": "Game log tails",
+      "description": "The last lines of the game's own log files (game.log, system.log, error.log), for diagnosing crashes or script errors. Not needed for campaign advice.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "lines": {
+            "type": "integer",
+            "description": "Lines per log file (default 20, at most 200)."
+          }
+        }
+      },
+      "annotations": {
+        "title": "Game log tails",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    }
+  ],
+  "resources": [
+    {
+      "name": "status",
+      "title": "Server status",
+      "uri": "hoi4://status",
+      "description": "Server version, save folders, save_as_binary setting, game files and cache counters as JSON (same as hoi4_get_server_status).",
+      "mimeType": "application/json"
+    },
+    {
+      "name": "guide",
+      "title": "How to use these tools",
+      "uri": "hoi4://guide",
+      "description": "Short routing guide: which tool answers which question, shared conventions and limits.",
+      "mimeType": "text/plain"
+    }
+  ],
+  "prompts": [
+    {
+      "name": "campaign_briefing",
+      "title": "Campaign briefing",
+      "description": "Brief me on my campaign from the newest save: date and age of the save, then the three most important actions with evidence.",
+      "arguments": [
+        {
+          "name": "objective",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "campaign_debrief",
+      "title": "What changed since an earlier save",
+      "description": "Compare the newest save with an earlier one: both dates, what improved, what got worse.",
+      "arguments": [
+        {
+          "name": "before_save",
+          "required": false
+        },
+        {
+          "name": "objective",
+          "required": false
+        }
+      ]
+    }
+  ]
+}

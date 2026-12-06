@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hoi4-copilot"
+version = "1.0.0"
+description = "Read-only Hearts of Iron IV campaign intelligence MCP server"
+license = "AGPL-3.0-or-later"
+authors = [{ name = "ghosttown256" }]
+requires-python = ">=3.11"
+dependencies = ["mcp>=1.10,<2"]
+
+[project.scripts]
+hoi4-copilot = "hoi4_copilot.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+

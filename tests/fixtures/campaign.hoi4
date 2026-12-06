@@ -1,0 +1,50 @@
+HOI4txt
+player="SPR"
+date="1940.8.1.1"
+version="1.19.3-test"
+game_unique_id="synthetic-campaign"
+dlcs={ "example DLC" }
+states={
+ 1={ owner="SPR" manpower_pool={ available=1200 locked=200 total=1400 } }
+ 2={ owner="POR" controller="SPR" manpower_pool={ total=2500 locked=1000 available=1500 } }
+}
+equipments={
+ infantry_equipment_1={ id={ id=51 type=70 } name="Infantry equipment" creator="SPR" }
+ ship_hull_light_1={ id={ id=70 type=70 } name="Escaped \"Class\" {A}" creator="SPR" modules={ engine=engine_1 } }
+ small_plane_airframe_1={ id={ id=80 type=70 } name="Test fighter" creator="SPR" }
+}
+division_templates={
+ division_template={ id={ id=10 type=52 } name="Infantry <test>" regiments={ infantry={ x=0 y=0 } infantry={x=0 y=1} infantry={x=0 y=2} } support={ engineer={x=0 y=0} } regimental_support={ field_guns={x=0 y=0} } }
+}
+countries={
+ SPR={
+  stability=0.35 war_support=0.6 command_power=25 research_slot=2
+  politics={ political_power=180 ruling_party=fascism ideas={ war_economy limited_exports } nested={political_power=999} }
+  fuel_status={ fuel=100 max_fuel=1000 }
+  convoys={ equipment={ equipment={ id={id=70 type=70} amount=31 } } }
+  manpower={ratio=50000}
+  focus={ current="test_focus" progress=12 completed="test_completed" completed={SPR shared_focus} }
+  technology={ technologies={ tech_a={level=1} tech_b={level=2} unresearched={level=0} } slots={ tech_c={points_factor=1.2} } }
+  diplomacy={ active_relations={ POR={ puppet={first="SPR" second="POR" autonomy_state="autonomy_puppet" freedom_level=0} } ENG={war_relation={ first="SPR" second="ENG" first_casualties=10 second_casualties=20 }} } }
+  units={
+   division={id={id=1 type=51} division_template_id={id=10 type=52} location=100 strength=85 organisation=40}
+   division={id={id=2 type=51} location=101}
+   fleet={ name="Fleet" task_force={ name="Task" mission={ mission=0 navy_engagement_rule=0 accessible_regions_range=2500 accessible_regions={1 2} accessible_regions_in_fleet={yes no} } ship={ id={id=51 type=51} definition=destroyer equipment={equipment={id={id=70 type=70} amount=1}} } } }
+  }
+  deployment={military_deployment_conveyor={ name="Training" role=
+   closed=no military_deployment_line={military_deployment={training=0.5 max_training=1}} }}
+  occupation_status={default_law=civilian_oversight division_template_id={id=10 type=52} occupation={FRA={states={1 2} compliance=20 resistance=30 strength_ratio=0}}}
+  production={
+   military_lines={active_factories=3 requested_factories=5 speed=4 cost=2 equipment_variant_index={id=51 type=70} factory_efficiencies={10 20 30} resources={ {resource=steel amount=4 need=2} } }
+   naval_lines={active_factories=2 requested_factories=2 equipment_variant_index={id=70 type=70}}
+   general_lines={building={active_factories=5 produced=20 cost=100 building={template=arms_factory location=1}}}
+   equipments={equipment={id={id=51 type=70} amount=120}}
+   industrial_organisations={example_mio={id={id=2 type=79} size=3 funds=50 trait="test_trait"}}
+  }
+ }
+ POR={stability=0.5 politics={political_power=0} fuel_status={fuel=0 max_fuel=500} focus={completed={POR shared_focus}} units={} }
+}
+faction={name="Synthetic Axis" members={"SPR" "POR"}}
+strategic_air={SPR={air_wing_pool={definition=fighter air_base={id=1 type=65} air_wings={id={id=5 type=69} name="Wing" count=20 mission={active=yes effectiveness=0.5 executing_mission=air_superiority} equipment={equipment={id={id=80 type=70} amount=20}}}}}}
+threat={threat=0.4}
+
